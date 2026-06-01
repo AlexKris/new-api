@@ -19,7 +19,6 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
-	"github.com/samber/lo"
 )
 
 type Adaptor struct {
@@ -28,6 +27,7 @@ type Adaptor struct {
 
 const aliAnthropicMessagesModelsEnv = "ALI_ANTHROPIC_MESSAGES_MODELS"
 const defaultAliAnthropicMessagesModels = "qwen,deepseek-v4,kimi,glm,minimax-m"
+const exactAliAnthropicMessagesModelPrefix = "="
 
 /*
 	var syncModels = []string{
@@ -42,17 +42,30 @@ func supportsAliAnthropicMessages(modelName string) bool {
 		return false
 	}
 
-	return lo.SomeBy(aliAnthropicMessagesModelPatterns(), func(pattern string) bool {
-		return strings.Contains(normalizedModelName, pattern)
-	})
+	for _, pattern := range aliAnthropicMessagesModelPatterns() {
+		if strings.HasPrefix(pattern, exactAliAnthropicMessagesModelPrefix) {
+			if normalizedModelName == strings.TrimPrefix(pattern, exactAliAnthropicMessagesModelPrefix) {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(normalizedModelName, pattern) {
+			return true
+		}
+	}
+	return false
 }
 
 func aliAnthropicMessagesModelPatterns() []string {
 	configuredModels := common.GetEnvOrDefaultString(aliAnthropicMessagesModelsEnv, defaultAliAnthropicMessagesModels)
-	return lo.FilterMap(strings.Split(configuredModels, ","), func(item string, _ int) (string, bool) {
+	patterns := make([]string, 0)
+	for _, item := range strings.Split(configuredModels, ",") {
 		pattern := strings.ToLower(strings.TrimSpace(item))
-		return pattern, pattern != ""
-	})
+		if pattern != "" && pattern != exactAliAnthropicMessagesModelPrefix {
+			patterns = append(patterns, pattern)
+		}
+	}
+	return patterns
 }
 
 var syncModels = []string{
