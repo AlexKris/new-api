@@ -1,10 +1,12 @@
 package claude
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -30,6 +32,66 @@ const (
 	WebSearchMaxUsesMedium = 5
 	WebSearchMaxUsesHigh   = 10
 )
+
+func openAIFileContentMimeType(mediaMessage dto.MediaContent) string {
+	if mediaMessage.Type != dto.ContentTypeFile {
+		return ""
+	}
+	file := mediaMessage.GetFile()
+	if file == nil || file.FileName == "" {
+		return ""
+	}
+	ext := strings.TrimPrefix(filepath.Ext(file.FileName), ".")
+	if ext == "" {
+		return ""
+	}
+	return service.GetMimeTypeByExtension(ext)
+}
+
+func appendClaudeFileContent(c *gin.Context, claudeMediaMessages []dto.ClaudeMediaMessage, mediaMessage dto.MediaContent) ([]dto.ClaudeMediaMessage, error) {
+	source := mediaMessage.ToFileSource()
+	if source == nil {
+		return claudeMediaMessages, nil
+	}
+	if mimeType := openAIFileContentMimeType(mediaMessage); mimeType != "" {
+		source = types.NewFileSourceFromData(source.GetRawData(), mimeType)
+	}
+	base64Data, mimeType, err := service.GetBase64Data(c, source, "formatting file for Claude")
+	if err != nil {
+		return nil, fmt.Errorf("get file data failed: %s", err.Error())
+	}
+	switch {
+	case strings.HasPrefix(mimeType, "application/pdf"):
+		return append(claudeMediaMessages, dto.ClaudeMediaMessage{
+			Type: "document",
+			Source: &dto.ClaudeMessageSource{
+				Type:      "base64",
+				MediaType: mimeType,
+				Data:      base64Data,
+			},
+		}), nil
+	case strings.HasPrefix(mimeType, "text/"):
+		textData, err := base64.StdEncoding.DecodeString(base64Data)
+		if err != nil {
+			return nil, fmt.Errorf("decode text file data failed: %s", err.Error())
+		}
+		return append(claudeMediaMessages, dto.ClaudeMediaMessage{
+			Type: "text",
+			Text: common.GetPointer(string(textData)),
+		}), nil
+	case strings.HasPrefix(mimeType, "image/"):
+		return append(claudeMediaMessages, dto.ClaudeMediaMessage{
+			Type: "image",
+			Source: &dto.ClaudeMessageSource{
+				Type:      "base64",
+				MediaType: mimeType,
+				Data:      base64Data,
+			},
+		}), nil
+	default:
+		return claudeMediaMessages, nil
+	}
+}
 
 func stopReasonClaude2OpenAI(reason string) string {
 	return reasonmap.ClaudeStopReasonToOpenAIFinishReason(reason)
@@ -381,28 +443,11 @@ func RequestOpenAI2ClaudeMessage(c *gin.Context, textRequest dto.GeneralOpenAIRe
 							})
 						}
 					default:
-						source := mediaMessage.ToFileSource()
-						if source == nil {
-							continue
-						}
-						base64Data, mimeType, err := service.GetBase64Data(c, source, "formatting image for Claude")
+						var err error
+						claudeMediaMessages, err = appendClaudeFileContent(c, claudeMediaMessages, mediaMessage)
 						if err != nil {
-							return nil, fmt.Errorf("get file data failed: %s", err.Error())
+							return nil, err
 						}
-						claudeMediaMessage := dto.ClaudeMediaMessage{
-							Source: &dto.ClaudeMessageSource{
-								Type: "base64",
-							},
-						}
-						if strings.HasPrefix(mimeType, "application/pdf") {
-							claudeMediaMessage.Type = "document"
-						} else {
-							claudeMediaMessage.Type = "image"
-						}
-
-						claudeMediaMessage.Source.MediaType = mimeType
-						claudeMediaMessage.Source.Data = base64Data
-						claudeMediaMessages = append(claudeMediaMessages, claudeMediaMessage)
 						continue
 					}
 				}
