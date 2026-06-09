@@ -357,6 +357,91 @@ function buildEmbeddingSample(lang: Lang, ctx: SampleContext): string {
   ].join('\n')
 }
 
+function buildRerankSample(lang: Lang, ctx: SampleContext): string {
+  const url = `${ctx.baseUrl}${ctx.endpointPath}`
+  const query = 'What is the capital of China?'
+  const documents = [
+    'Beijing is the capital of China.',
+    'Shanghai is a major financial center in China.',
+    'Tokyo is the capital of Japan.',
+  ]
+
+  const body = {
+    model: ctx.modelName,
+    query,
+    documents,
+    top_n: 2,
+    return_documents: true,
+  }
+  const bodyJson = JSON.stringify(body, null, 2)
+
+  if (lang === 'curl') {
+    return [
+      `curl ${url} \\`,
+      `  -H "Authorization: Bearer $${ctx.apiKeyEnv}" \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -d '${bodyJson.replace(/\n/g, '\n     ')}'`,
+    ].join('\n')
+  }
+
+  if (lang === 'python') {
+    return [
+      'import requests',
+      '',
+      'payload = {',
+      `    "model": "${ctx.modelName}",`,
+      `    "query": "${query}",`,
+      '    "documents": [',
+      ...documents.map((document) => `        "${document}",`),
+      '    ],',
+      '    "top_n": 2,',
+      '    "return_documents": True,',
+      '}',
+      '',
+      `response = requests.post(`,
+      `    "${url}",`,
+      `    headers={`,
+      `        "Authorization": "Bearer <YOUR_API_KEY>",`,
+      `        "Content-Type": "application/json",`,
+      `    },`,
+      `    json=payload,`,
+      ')',
+      '',
+      'print(response.json()["results"])',
+    ].join('\n')
+  }
+
+  if (lang === 'typescript') {
+    return [
+      `const response = await fetch('${url}', {`,
+      `  method: 'POST',`,
+      `  headers: {`,
+      `    Authorization: \`Bearer \${process.env.${ctx.apiKeyEnv}}\`,`,
+      `    'Content-Type': 'application/json',`,
+      `  },`,
+      `  body: JSON.stringify(${bodyJson}),`,
+      `})`,
+      '',
+      `const data = await response.json()`,
+      `console.log(data.results)`,
+    ].join('\n')
+  }
+
+  return [
+    `const response = await fetch('${url}', {`,
+    `  method: 'POST',`,
+    `  headers: {`,
+    `    Authorization: \`Bearer \${process.env.${ctx.apiKeyEnv}}\`,`,
+    `    'Content-Type': 'application/json',`,
+    `  },`,
+    `  body: JSON.stringify(${bodyJson}),`,
+    `})`,
+    '',
+    `const data = await response.json()`,
+    `console.log(data.results)`,
+  ].join('\n')
+}
+
 function buildImageSample(lang: Lang, ctx: SampleContext): string {
   const url = `${ctx.baseUrl}${ctx.endpointPath}`
   const prompt = 'A serene koi pond at sunset, ukiyo-e style.'
@@ -436,8 +521,8 @@ function buildSample(
 ): string {
   if (endpointType === 'anthropic') return buildAnthropicSample(lang, ctx)
   if (endpointType === 'gemini') return buildGeminiSample(lang, ctx)
-  if (endpointType === 'embeddings' || endpointType === 'jina-rerank')
-    return buildEmbeddingSample(lang, ctx)
+  if (endpointType === 'jina-rerank') return buildRerankSample(lang, ctx)
+  if (endpointType === 'embeddings') return buildEmbeddingSample(lang, ctx)
   if (endpointType === 'image-generation') return buildImageSample(lang, ctx)
   return buildChatSample(lang, ctx)
 }
