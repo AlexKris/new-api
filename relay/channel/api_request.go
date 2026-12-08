@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -17,8 +18,10 @@ import (
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/datamask"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -417,6 +420,9 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if info.ChannelSetting.TLSInsecureSkipVerify {
 		dialer.TLSClientConfig = common2.InsecureTLSConfig
 	}
+	if dmErr := VerifyOutboundDataMaskingPolicyOnly(c, info); dmErr != nil {
+		return nil, dmErr
+	}
 	targetConn, resp, err := dialer.DialContext(c.Request.Context(), fullRequestURL, targetHeader)
 	if err != nil {
 		statusCode := http.StatusInternalServerError
@@ -474,6 +480,11 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 			policy.String())
 	}
 
+	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	if dmErr := verifyOutboundRequestDataMasking(c, req, info); dmErr != nil {
+		return nil, dmErr
+	}
+
 	if info.IsStream {
 		helper.SetEventStreamHeaders(c)
 		// 处理流式请求的 ping 保活
@@ -485,7 +496,6 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 
-	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
 	resp, err := relayClient.Do(req)
 	if err != nil {
 		logger.LogError(c, common2.LogText("do request failed: %s", err.Error()))
@@ -551,4 +561,101 @@ func newTaskAPIRequest(c *gin.Context, fullRequestURL string, requestBody io.Rea
 		return nil, errors.New("task client request is missing")
 	}
 	return http.NewRequestWithContext(c.Request.Context(), c.Request.Method, fullRequestURL, requestBody)
+}
+
+func verifyOutboundRequestDataMasking(c *gin.Context, req *http.Request, info *common.RelayInfo) *types.NewAPIError {
+	if c == nil || req == nil {
+		return nil
+	}
+	var bodyBytes []byte
+	if req.GetBody != nil {
+		rc, err := req.GetBody()
+		if err != nil {
+			return VerifyOutboundDataMaskingBytes(c, info, nil)
+		}
+		data, readErr := io.ReadAll(rc)
+		_ = rc.Close()
+		if readErr != nil {
+			return VerifyOutboundDataMaskingBytes(c, info, nil)
+		}
+		bodyBytes = data
+	} else if req.Body != nil {
+		data, readErr := io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		if readErr != nil {
+			return VerifyOutboundDataMaskingBytes(c, info, nil)
+		}
+		bodyBytes = data
+		req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		req.ContentLength = int64(len(bodyBytes))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+		}
+	}
+	return VerifyOutboundDataMaskingBytes(c, info, bodyBytes)
+}
+
+// VerifyOutboundDataMaskingPolicyOnly asserts the locked DataMaskingDecision,
+// active policy version, and authoritative selected-channel policy without
+// re-scanning a JSON payload (used right before WebSocket dials and post-dial
+// frame writes).
+func VerifyOutboundDataMaskingPolicyOnly(c *gin.Context, info *common.RelayInfo) *types.NewAPIError {
+	if c == nil {
+		return nil
+	}
+	channelID, fallbackSetting := resolveOutboundChannelMeta(c, info)
+	if err := service.VerifyPreSendDataMaskingPolicyOnly(c, channelID, fallbackSetting); err != nil {
+		service.SuppressRelayCallArchiveBodies(c)
+		return err
+	}
+	return nil
+}
+
+func resolveOutboundChannelMeta(c *gin.Context, info *common.RelayInfo) (int, *dto.ChannelSettings) {
+	channelID := common2.GetContextKeyInt(c, appconstant.ContextKeyChannelId)
+	var fallbackSetting *dto.ChannelSettings
+	if info != nil {
+		if info.ChannelId > 0 {
+			channelID = info.ChannelId
+		}
+		chSettingCopy := info.ChannelSetting
+		fallbackSetting = &chSettingCopy
+	} else if chSetting, ok := common2.GetContextKeyType[dto.ChannelSettings](c, appconstant.ContextKeyChannelSetting); ok {
+		fallbackSetting = &chSetting
+	}
+	return channelID, fallbackSetting
+}
+
+// VerifyOutboundDataMaskingBytes enforces the symmetric pre-send data masking
+// invariant and post-conversion final outbound text check unconditionally
+// (never skipping when Replaced == 0), returning a blocking *types.NewAPIError
+// on any violation before any upstream dial or bytes are sent.
+func VerifyOutboundDataMaskingBytes(c *gin.Context, info *common.RelayInfo, bodyBytes []byte) *types.NewAPIError {
+	if c == nil {
+		return nil
+	}
+	var sess *datamask.ResponseUnmaskSession
+	if rawSess, ok := common2.GetContextKey(c, appconstant.ContextKeyDataMaskingUnmask); ok && rawSess != nil {
+		sess, _ = rawSess.(*datamask.ResponseUnmaskSession)
+	}
+	channelID, fallbackSetting := resolveOutboundChannelMeta(c, info)
+	if err := service.VerifyPreSendDataMaskingInvariant(c, channelID, fallbackSetting, bodyBytes, sess); err != nil {
+		service.SuppressRelayCallArchiveBodies(c)
+		return err
+	}
+	// Preserve cryptographic digest stamping in non-replace/legacy paths when a
+	// masking session has active mappings.
+	if len(bodyBytes) > 0 && sess != nil && sess.HasMappings() {
+		if rawRep, ok := common2.GetContextKey(c, appconstant.ContextKeyDataMasking); ok && rawRep != nil {
+			if rep, ok := rawRep.(datamask.Report); ok && !rep.OutboundVerified {
+				ver := sess.VerifyOutboundPayload(bodyBytes)
+				rep.OutboundVerified = ver.Verified
+				rep.OutboundBytes = ver.Bytes
+				rep.OutboundSHA256 = ver.SHA256
+				rep.OutboundResidual = ver.ResidualCount
+				common2.SetContextKey(c, appconstant.ContextKeyDataMasking, rep)
+			}
+		}
+	}
+	return nil
 }

@@ -40,8 +40,7 @@ relay.retry_get_channel_failed: "Failed to get available channel for model {{.Mo
 relay.retry_no_available_channel: "No available channel for model {{.Model}} under group {{.Group}} (retry)"
 relay.access_token_unsupported: "Access tokens are not supported here"
 
-# Emails and the name of the token created at registration
-user.default_token_name: "{{.Username}}'s initial token"
+# Emails
 email.verification.subject: "{{.SystemName}} email verification"
 email.verification.greeting: "Hello, you are verifying your email address for {{.SystemName}}."
 email.verification.code: "Your verification code is: <strong>{{.Code}}</strong>"
@@ -91,3 +90,7 @@ channel.upstream_update_added_models: "Added model examples (showing {{.Shown}}/
 channel.upstream_update_removed_models: "Removed model examples (showing {{.Shown}}/{{.Total}}): {{.Models}}"
 channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}/{{.Total}}): {{.Ids}}"
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
+
+# Relay call archive messages
+relay_call_archive.not_found: "Relay call archive record does not exist"
+relay_call_archive.body_missing: "Relay call archive body has been cleaned up or does not exist"

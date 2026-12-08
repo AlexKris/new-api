@@ -16,7 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Eye, EyeOff } from 'lucide-react'
+import { Link } from '@tanstack/react-router'
+import { Eye, EyeOff, ShieldAlert } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -27,7 +28,7 @@ import {
 } from '@/components/ui/tooltip'
 
 import { CommonLogsStats } from './common-logs-stats'
-import { useUsageLogsContext } from './usage-logs-provider'
+import { useLogsViewScope, useUsageLogsContext } from './usage-logs-provider'
 
 /**
  * Page-header actions for the Common Logs view: live usage stats plus a
@@ -38,11 +39,23 @@ import { useUsageLogsContext } from './usage-logs-provider'
  */
 export function CommonLogsHeaderActions() {
   const { t } = useTranslation()
+  const { isAdminView } = useLogsViewScope()
   const { sensitiveVisible, setSensitiveVisible } = useUsageLogsContext()
 
   return (
     <div className='flex flex-wrap items-center gap-2'>
       <CommonLogsStats />
+      {isAdminView && (
+        <Button
+          variant='outline'
+          size='sm'
+          className='h-7 gap-1.5 px-2.5 text-xs'
+          render={<Link to='/data-masking' />}
+        >
+          <ShieldAlert className='size-3.5' aria-hidden='true' />
+          {t('Masking Dashboard')}
+        </Button>
+      )}
       <Tooltip>
         <TooltipTrigger
           render={

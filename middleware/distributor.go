@@ -99,6 +99,10 @@ func Distribute() func(c *gin.Context) {
 		}
 		if pinned || shouldSelectChannel {
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+			if _, dmErr := service.ResolveAndLockDataMaskingDecision(c, modelRequest.Model, usingGroup, c.Request.URL.Path); dmErr != nil {
+				abortWithOpenAiMessage(c, dmErr.StatusCode, dmErr.Error(), dmErr.GetErrorCode())
+				return
+			}
 			var selectErr *service.ChannelSelectError
 			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned {
 				if selected, ok := value.(taskPluginEndpointSelection); ok && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {
@@ -176,7 +180,11 @@ func channelMatchesExpectedTaskPlugin(c *gin.Context, channel *model.Channel, ex
 		return channel.Type != constant.ChannelTypeTaskPlugin
 	}
 	if channel.Type == constant.ChannelTypeTaskPlugin || channel.Type == constant.ChannelTypeNewAPI {
-		return channel.GetSetting().BindsTaskPlugin(expected)
+		setting, err := channel.ParseSetting()
+		if err != nil {
+			return false
+		}
+		return setting.BindsTaskPlugin(expected)
 	}
 
 	if c == nil {
@@ -206,7 +214,10 @@ func pinnedEndpointCandidateForChannel(c *gin.Context, channel *model.Channel, e
 	}
 	expectedOwned := false
 	selected := jsplugin.ProtocolBinding{}
-	setting := channel.GetSetting()
+	setting, settingErr := channel.ParseSetting()
+	if settingErr != nil {
+		return jsplugin.ProtocolBinding{}, false
+	}
 	for _, candidate := range candidates {
 		if candidate.Plugin == nil {
 			continue
@@ -597,15 +608,25 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 			}
 		}
 	}
+	channelSetting, settingErr := channel.ParseSetting()
+	if settingErr != nil {
+		logger.LogError(c, common.LogText("selected channel %d has corrupted setting JSON: %v", channel.Id, settingErr))
+		return types.NewErrorWithStatusCode(errors.New("selected channel has corrupted configuration"), types.ErrorCode("DATA_MASKING_INTERNAL_ERROR"), http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+	}
+	channelOtherSetting, otherErr := channel.ParseOtherSettings()
+	if otherErr != nil {
+		logger.LogError(c, common.LogText("selected channel %d has corrupted other_settings JSON: %v", channel.Id, otherErr))
+		return types.NewErrorWithStatusCode(errors.New("selected channel has corrupted configuration"), types.ErrorCode("DATA_MASKING_INTERNAL_ERROR"), http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+	}
 	common.SetContextKey(c, constant.ContextKeyChannelId, channel.Id)
 	common.SetContextKey(c, constant.ContextKeyChannelName, channel.Name)
 	common.SetContextKey(c, constant.ContextKeyChannelType, channel.Type)
 	common.SetContextKey(c, constant.ContextKeyChannelCreateTime, channel.CreatedTime)
-	common.SetContextKey(c, constant.ContextKeyChannelSetting, channel.GetSetting())
-	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, channel.GetOtherSettings())
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, channelSetting)
+	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, channelOtherSetting)
 	switch channel.Type {
 	case constant.ChannelTypeTaskPlugin:
-		c.Set("task_plugin_key", channel.GetSetting().TaskPluginKey)
+		c.Set("task_plugin_key", channelSetting.TaskPluginKey)
 	case constant.ChannelTypeNewAPI:
 		// The bound plugin verified above executes; ordinary requests through
 		// the same gateway channel carry no pinned plugin.

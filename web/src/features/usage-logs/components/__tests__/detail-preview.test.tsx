@@ -22,7 +22,14 @@ import {
   getCoreRowModel,
   useReactTable,
 } from '@tanstack/react-table'
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from '@testing-library/react'
 import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
 import { afterAll, afterEach, beforeEach, expect, test, vi } from 'vitest'
@@ -104,6 +111,7 @@ beforeEach(async () => {
   await i18n.init({
     lng: 'en',
     resources: { en },
+    nsSeparator: false,
     interpolation: { escapeValue: false },
   })
   useSystemConfigStore
@@ -325,6 +333,216 @@ test('quota saturation remains first and only billing adds to the counter', () =
     },
   })
   expect(preview.textContent).toBe('Quota clamped+1')
+})
+
+test('data masking inline markers keep billing summary visible and render compact badge for admins only', async () => {
+  i18n.addResourceBundle('zh', 'translation', zh.translation)
+
+  const replacedOther: LogOtherData = {
+    model_price: 0.25,
+    admin_info: {
+      data_masking: {
+        mode: 'replace',
+        hits: { phone_cn: 2, email: 1 },
+        replaced: 2,
+        elapsed_ms: 1,
+        truncated: false,
+      },
+    },
+  }
+  const preview = renderPreview(replacedOther, true)
+  expect(preview).toHaveTextContent('Per-call · $0.25')
+  expect(preview).toHaveTextContent('Masked 2')
+  await act(() => i18n.changeLanguage('zh'))
+  expect(
+    screen.getByRole('button', { name: '每次调用 · $0.25已脱敏 2 处' })
+  ).toBeVisible()
+})
+
+test('details dialog opens on Overview by default and renders matched items and detect-mode preview placeholders in the Data masking tab', async () => {
+  const reportOther: LogOtherData = {
+    model_price: 0.25,
+    admin_info: {
+      data_masking: {
+        mode: 'detect',
+        hits: { dictionary: 2, phone: 1 },
+        replaced: 0,
+        items: [
+          {
+            category: 'dictionary',
+            preview: '星辰科技',
+            placeholder: '甲方机构A',
+            action: 'detected',
+            count: 1,
+          },
+          {
+            category: 'dictionary',
+            preview: 'acme',
+            action: 'skipped_code',
+            count: 1,
+          },
+          {
+            category: 'phone',
+            preview: '13812345678',
+            placeholder: '[PHONE_a1b2c3d4]',
+            action: 'replaced',
+            count: 1,
+          },
+        ],
+        elapsed_ms: 1,
+        truncated: true,
+        partial: true,
+      },
+    },
+  }
+  const preview = renderPreview(reportOther, true)
+  fireEvent.click(preview)
+  const dialog = within(await screen.findByRole('dialog'))
+
+  // Default tab stays Overview per product convention.
+  expect(dialog.getByRole('tab', { name: 'Overview' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  const maskingTab = dialog.getByRole('tab', { name: /Data Masking Details/ })
+  expect(maskingTab).toHaveAttribute('aria-selected', 'false')
+  expect(maskingTab).toHaveTextContent('3')
+
+  fireEvent.click(dialog.getByRole('button', { name: 'View matched items' }))
+  expect(maskingTab).toHaveAttribute('aria-selected', 'true')
+  expect(dialog.getByText('星辰科技')).toBeVisible()
+  expect(dialog.getByText('13812345678')).toBeVisible()
+  expect(dialog.getByText('Preview:')).toBeVisible()
+  expect(dialog.getByText('甲方机构A')).toBeVisible()
+  expect(dialog.getByText('[PHONE_a1b2c3d4]')).toBeVisible()
+  expect(dialog.getByText('Skipped (code/path)')).toBeVisible()
+  expect(
+    dialog.getByText('Detection truncated at the scan limit')
+  ).toBeVisible()
+  expect(dialog.getByText('Some content could not be inspected')).toBeVisible()
+  expect(
+    dialog.queryByText(
+      'Dictionary words show matched terms; credentials and personal identifiers show masked previews only.'
+    )
+  ).not.toBeInTheDocument()
+})
+
+test('data masking detect-only hits show compact hit badge beside billing price for admins and stay hidden from non-admins', () => {
+  const detectedOther: LogOtherData = {
+    model_price: 0.25,
+    admin_info: {
+      data_masking: {
+        mode: 'detect',
+        hits: { phone_cn: 2, dictionary: 1 },
+        elapsed_ms: 1,
+        truncated: false,
+      },
+    },
+  }
+  const adminPreview = renderPreview(detectedOther, true)
+  expect(adminPreview).toHaveTextContent('Per-call · $0.25')
+  expect(adminPreview).toHaveTextContent('Hits 3')
+
+  render(
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={client}>
+        <DetailPreview other={detectedOther} isAdmin={false} />
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+  expect(screen.getByRole('button', { name: 'Per-call · $0.25' })).toBeVisible()
+})
+
+test('clean data masking scan leaves billing preview uncluttered and quota saturation stays ahead of billing with masking badge preserved', () => {
+  const cleanPreview = renderPreview({
+    model_price: 0.25,
+    admin_info: {
+      data_masking: {
+        mode: 'replace',
+        hits: {},
+        replaced: 0,
+        elapsed_ms: 0,
+        truncated: false,
+      },
+    },
+  })
+  expect(cleanPreview.textContent).toBe('Per-call · $0.25')
+
+  render(
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={client}>
+        <DetailPreview
+          isAdmin
+          other={{
+            model_price: 0.25,
+            admin_info: {
+              quota_saturation: {
+                op: 'round',
+                kind: 'overflow',
+                original: 3e9,
+                clamped: 2147483647,
+              },
+              data_masking: {
+                mode: 'replace',
+                hits: { phone_cn: 1 },
+                replaced: 1,
+                elapsed_ms: 1,
+                truncated: false,
+              },
+            },
+          }}
+        />
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+  expect(
+    screen.getByRole('button', { name: /Quota clamped\+1.*Masked 1/ })
+  ).toBeVisible()
+})
+
+test('clean request with image partial flag does not show false Incomplete coverage badge while severe new leaks show rose badge and outbound wire proof', async () => {
+  const partialCleanPreview = renderPreview({
+    model_price: 0.25,
+    admin_info: {
+      data_masking: {
+        mode: 'replace',
+        hits: {},
+        replaced: 0,
+        elapsed_ms: 1,
+        truncated: false,
+        partial: true,
+      },
+    },
+  })
+  expect(partialCleanPreview.textContent).toBe('Per-call · $0.25')
+  expect(partialCleanPreview).not.toHaveTextContent('Incomplete coverage')
+
+  cleanup()
+  const severePreview = renderPreview({
+    model_price: 0.25,
+    admin_info: {
+      data_masking: {
+        mode: 'replace',
+        hits: { secret_prefix: 1, dictionary: 2 },
+        severe_hits: 1,
+        novel_severe_hits: 1,
+        replaced: 3,
+        elapsed_ms: 2,
+        truncated: false,
+        outbound_verified: true,
+        outbound_bytes: 4096,
+        outbound_sha256:
+          '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
+      },
+    },
+  })
+  expect(severePreview).toHaveTextContent('Masked 3')
+  expect(severePreview).not.toHaveTextContent('Severe new')
+  fireEvent.click(severePreview)
+  const dialog = within(await screen.findByRole('dialog'))
+  expect(dialog.queryByText('New severe leaks')).not.toBeInTheDocument()
+  expect(dialog.getByText('Zero plaintext verified')).toBeVisible()
+  expect(dialog.getByText('sha256:9f86d081884c')).toBeVisible()
 })
 
 test.each([true, false])(

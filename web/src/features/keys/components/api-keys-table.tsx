@@ -18,16 +18,22 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
-import { flexRender, type Table as TanstackTable } from '@tanstack/react-table'
+import {
+  flexRender,
+  type OnChangeFn,
+  type SortingState,
+  type Table as TanstackTable,
+} from '@tanstack/react-table'
 import { Database } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
   DISABLED_ROW_DESKTOP,
   DISABLED_ROW_MOBILE,
+  DataTableManualSearchInput,
   DataTablePage,
-  useDebouncedColumnFilter,
+  updateManualStringFilter,
   useDataTable,
 } from '@/components/data-table'
 import { StatusBadge } from '@/components/status-badge'
@@ -38,20 +44,21 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from '@/components/ui/empty'
-import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
+import { getUserGroups } from '@/lib/api'
 import { createServerError } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
-import { getApiKeys, searchApiKeys } from '../api'
+import { getApiKeyGroupCounts, getApiKeys, searchApiKeys } from '../api'
 import {
   API_KEY_STATUS,
   API_KEY_STATUS_OPTIONS,
   API_KEY_STATUSES,
+  DEFAULT_API_KEY_STATUS_FILTER,
   ERROR_MESSAGES,
 } from '../constants'
-import type { ApiKey } from '../types'
+import type { ApiKey, ApiKeySortBy } from '../types'
 import { ApiKeyQuotaCell } from './api-key-quota-cell'
 import { ApiKeyActivityCell } from './api-key-timestamp-cell'
 import {
@@ -66,10 +73,22 @@ import { DataTableRowActions } from './data-table-row-actions'
 
 const route = getRouteApi('/_authenticated/keys/')
 const API_KEYS_COLUMN_VISIBILITY_STORAGE_KEY = 'api-keys:column-visibility'
+const DEFAULT_GROUP_FILTER_VALUE = '__default__'
 const API_KEYS_MOBILE_SKELETON_IDS = Array.from(
   { length: 5 },
   (_, index) => `api-key-mobile-skeleton-${index + 1}`
 )
+
+const API_KEY_SORTABLE_COLUMNS = new Set<ApiKeySortBy>([
+  'id',
+  'name',
+  'status',
+  'quota',
+  'group',
+  'created_time',
+  'accessed_time',
+  'expired_time',
+])
 
 function isDisabledApiKeyRow(apiKey: ApiKey) {
   return apiKey.status !== API_KEY_STATUS.ENABLED
@@ -220,6 +239,20 @@ export function ApiKeysTable() {
   const { refreshTrigger } = useApiKeys()
   const [now, setNow] = useState(() => Date.now())
   const columns = useApiKeysColumns(now)
+  const [sorting, setSorting] = useState<SortingState>([
+    { id: 'name', desc: false },
+  ])
+  const search = route.useSearch()
+  const searchWithDefaultStatus = useMemo(
+    () => ({
+      ...search,
+      status:
+        Array.isArray(search.status) && search.status.length > 0
+          ? search.status
+          : DEFAULT_API_KEY_STATUS_FILTER,
+    }),
+    [search]
+  )
 
   useEffect(() => {
     const intervalId = window.setInterval(() => {
@@ -238,26 +271,93 @@ export function ApiKeysTable() {
     onPaginationChange,
     ensurePageInRange,
   } = useTableUrlState({
-    search: route.useSearch(),
+    search: searchWithDefaultStatus,
     navigate: route.useNavigate(),
     pagination: { defaultPage: 1, defaultPageSize: 20 },
     globalFilter: { enabled: true, key: 'filter' },
     columnFilters: [
       { columnId: 'status', searchKey: 'status', type: 'array' },
+      { columnId: 'group', searchKey: 'group', type: 'array' },
       { columnId: '_tokenSearch', searchKey: 'token', type: 'string' },
     ],
   })
 
-  const {
-    value: tokenFilter,
-    inputValue: tokenFilterInput,
-    setInputValue: setTokenFilterInput,
-  } = useDebouncedColumnFilter({
-    columnFilters,
-    columnId: '_tokenSearch',
-    onColumnFiltersChange,
-  })
+  const tokenFilterFromUrl =
+    (columnFilters.find((filter) => filter.id === '_tokenSearch')
+      ?.value as string) || ''
+  const selectedStatusFilter = useMemo(() => {
+    const statusFilter = columnFilters.find(
+      (filter) => filter.id === 'status'
+    )?.value
+    return Array.isArray(statusFilter) && statusFilter.length > 0
+      ? (statusFilter as string[])
+      : DEFAULT_API_KEY_STATUS_FILTER
+  }, [columnFilters])
+  const selectedGroupFilter = useMemo(() => {
+    const groupFilter = columnFilters.find(
+      (filter) => filter.id === 'group'
+    )?.value
+    return Array.isArray(groupFilter) ? (groupFilter as string[]) : []
+  }, [columnFilters])
+  const effectiveColumnFilters = useMemo(() => {
+    const hasStatusFilter = columnFilters.some(
+      (filter) =>
+        filter.id === 'status' &&
+        Array.isArray(filter.value) &&
+        filter.value.length > 0
+    )
+    if (hasStatusFilter) return columnFilters
+    return [
+      ...columnFilters,
+      { id: 'status', value: DEFAULT_API_KEY_STATUS_FILTER },
+    ]
+  }, [columnFilters])
+  const [nameFilterInput, setNameFilterInput] = useState(globalFilter || '')
+  const [tokenFilterInput, setTokenFilterInput] = useState(tokenFilterFromUrl)
+
+  useEffect(() => {
+    setNameFilterInput(globalFilter || '')
+    setTokenFilterInput(tokenFilterFromUrl)
+  }, [globalFilter, tokenFilterFromUrl])
+
+  const commitFilters = () => {
+    const nextNameFilter = nameFilterInput.trim()
+    onGlobalFilterChange?.(nextNameFilter)
+    onColumnFiltersChange((previous) =>
+      updateManualStringFilter(previous, '_tokenSearch', tokenFilterInput)
+    )
+  }
+
+  const resetFilters = () => {
+    setNameFilterInput('')
+    setTokenFilterInput('')
+  }
+
+  const tokenFilter = tokenFilterFromUrl
   const shouldSearch = Boolean(globalFilter?.trim() || tokenFilter.trim())
+  const sortParams = useMemo(() => {
+    const activeSort = sorting[0]
+    if (
+      !activeSort ||
+      !API_KEY_SORTABLE_COLUMNS.has(activeSort.id as ApiKeySortBy)
+    ) {
+      return {}
+    }
+    return {
+      sort_by: activeSort.id as ApiKeySortBy,
+      sort_order: activeSort.desc ? ('desc' as const) : ('asc' as const),
+    }
+  }, [sorting])
+
+  const handleSortingChange: OnChangeFn<SortingState> = (updater) => {
+    setSorting((previous) => {
+      const next = typeof updater === 'function' ? updater(previous) : updater
+      if (pagination.pageIndex > 0) {
+        onPaginationChange({ ...pagination, pageIndex: 0 })
+      }
+      return next
+    })
+  }
 
   // Fetch data with React Query
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
@@ -268,19 +368,30 @@ export function ApiKeysTable() {
       pagination.pageSize,
       globalFilter,
       tokenFilter,
+      selectedStatusFilter,
+      selectedGroupFilter,
+      sortParams,
       refreshTrigger,
     ],
     queryFn: async () => {
+      const filterParams = {
+        status: selectedStatusFilter.join(','),
+        group: selectedGroupFilter.join(','),
+      }
       const result = shouldSearch
         ? await searchApiKeys({
             keyword: globalFilter,
             token: tokenFilter,
             p: pagination.pageIndex + 1,
             size: pagination.pageSize,
+            ...filterParams,
+            ...sortParams,
           })
         : await getApiKeys({
             p: pagination.pageIndex + 1,
             size: pagination.pageSize,
+            ...filterParams,
+            ...sortParams,
           })
 
       if (!result.success) {
@@ -303,12 +414,51 @@ export function ApiKeysTable() {
   })
 
   const apiKeys = data?.items || []
+  const { data: groupsData } = useQuery({
+    queryKey: ['user-groups'],
+    queryFn: getUserGroups,
+    staleTime: 0,
+  })
+  const { data: groupCountsData } = useQuery({
+    queryKey: ['api-key-group-counts', selectedStatusFilter, refreshTrigger],
+    queryFn: () =>
+      getApiKeyGroupCounts({ status: selectedStatusFilter.join(',') }),
+    staleTime: 0,
+  })
+  const groupFilterOptions = useMemo(() => {
+    const groupCounts = new Map(
+      (Array.isArray(groupCountsData?.data) ? groupCountsData.data : []).map(
+        (item) => [item.group, item.count]
+      )
+    )
+    const options = new Map<
+      string,
+      { label: string; value: string; count?: number }
+    >()
+    for (const group of Object.keys(groupsData?.data ?? {})) {
+      options.set(group, {
+        label: group,
+        value: group,
+        count: groupCounts.get(group),
+      })
+    }
+    for (const [group, count] of groupCounts) {
+      options.set(group, {
+        label: group || t('Default'),
+        value: group || DEFAULT_GROUP_FILTER_VALUE,
+        count,
+      })
+    }
+    return [...options.values()].sort((a, b) => a.label.localeCompare(b.label))
+  }, [groupCountsData?.data, groupsData?.data, t])
 
   const { table } = useDataTable({
     data: apiKeys,
     columns,
     enableRowSelection: true,
-    columnFilters,
+    sorting,
+    onSortingChange: handleSortingChange,
+    columnFilters: effectiveColumnFilters,
     columnVisibilityStorageKey: API_KEYS_COLUMN_VISIBILITY_STORAGE_KEY,
     globalFilter,
     pagination,
@@ -316,7 +466,9 @@ export function ApiKeysTable() {
     onPaginationChange,
     onGlobalFilterChange,
     onColumnFiltersChange,
+    manualFiltering: true,
     manualPagination: true,
+    manualSorting: true,
     totalCount: data?.total || 0,
     ensurePageInRange,
   })
@@ -351,22 +503,43 @@ export function ApiKeysTable() {
       skeletonKeyPrefix='api-keys-skeleton'
       applyHeaderSize
       toolbarProps={{
-        searchPlaceholder: t('Filter by name...'),
-        searchDebounceMs: 500,
-        additionalSearch: (
-          <Input
-            placeholder={t('Filter by API key...')}
-            aria-label={t('Filter by API key...')}
-            value={tokenFilterInput}
-            onChange={(e) => setTokenFilterInput(e.target.value)}
+        customSearch: (
+          <DataTableManualSearchInput
+            placeholder={t('Filter by name...')}
+            aria-label={t('Filter by name...')}
+            value={nameFilterInput}
+            onValueChange={setNameFilterInput}
+            onSubmit={commitFilters}
             className='w-full sm:w-50 lg:w-60'
           />
         ),
+        additionalSearch: (
+          <DataTableManualSearchInput
+            placeholder={t('Filter by API key...')}
+            aria-label={t('Filter by API key...')}
+            value={tokenFilterInput}
+            onValueChange={setTokenFilterInput}
+            onSubmit={commitFilters}
+            className='w-full sm:w-50 lg:w-60'
+          />
+        ),
+        hasAdditionalFilters: Boolean(
+          nameFilterInput.trim() || tokenFilterInput.trim()
+        ),
+        onReset: resetFilters,
+        onSearch: commitFilters,
+        searchLoading: isFetching,
         filters: [
           {
             columnId: 'status',
             title: t('Status'),
             options: API_KEY_STATUS_OPTIONS,
+            singleSelect: true,
+          },
+          {
+            columnId: 'group',
+            title: t('Group'),
+            options: groupFilterOptions,
             singleSelect: true,
           },
         ],

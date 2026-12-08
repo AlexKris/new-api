@@ -17,15 +17,18 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient } from '@tanstack/react-query'
-import { afterEach, describe, expect, test } from 'vitest'
+import axios, { AxiosError, AxiosHeaders } from 'axios'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { useAuthStore, type AuthBundle } from '../stores/auth-store'
 import {
   applyAuthRotation,
+  applyAuthBundle,
   bootstrapAuthentication,
   clearAuthenticatedClientState,
   createRefreshRunner,
   isAuthBundle,
+  refreshAuthentication,
   type AuthRefreshRuntime,
 } from './auth-session'
 
@@ -51,10 +54,49 @@ const bundle: AuthBundle = {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   useAuthStore.getState().auth.reset('idle')
 })
 
 describe('authentication session coordination', () => {
+  for (const retryAfter of [
+    '60',
+    new Date(1060000).toUTCString(),
+    'invalid',
+    undefined,
+  ]) {
+    test(`refresh respects cooldown for Retry-After=${retryAfter} without clearing the session`, async () => {
+      let now = 1000000
+      let requests = 0
+      vi.spyOn(Date, 'now').mockImplementation(() => now)
+      vi.spyOn(axios.Axios.prototype, 'request').mockImplementation(
+        async () => {
+          requests += 1
+          if (requests === 1) {
+            const config = { headers: new AxiosHeaders() }
+            throw new AxiosError('limited', undefined, config, undefined, {
+              status: 429,
+              statusText: 'Too Many Requests',
+              headers: { 'retry-after': retryAfter },
+              config,
+              data: '',
+            })
+          }
+          return { status: 200, data: { success: true, data: bundle } }
+        }
+      )
+      applyAuthBundle(bundle, false)
+      expect((await refreshAuthentication()).kind).toBe('transient_error')
+      now += 59000
+      expect((await refreshAuthentication()).kind).toBe('transient_error')
+      expect(requests).toBe(1)
+      expect(useAuthStore.getState().auth.session?.sid).toBe(bundle.session.sid)
+      now += 1000
+      expect((await refreshAuthentication()).kind).toBe('authenticated')
+      expect(requests).toBe(2)
+    })
+  }
+
   test('bootstrap distinguishes a completed anonymous check from an active session', async () => {
     useAuthStore.getState().auth.reset('complete')
     expect(await bootstrapAuthentication()).toEqual({ kind: 'anonymous' })

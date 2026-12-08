@@ -35,6 +35,7 @@ import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { defaultTopNavLinks } from '../config/top-nav.config'
+import { getTopNavEntries } from '../lib/top-nav-entries'
 import type { TopNavLink } from '../types'
 import { HeaderLogo } from './header-logo'
 
@@ -97,7 +98,9 @@ export function PublicHeader(props: PublicHeaderProps) {
   const user = auth.user
   const isAuthenticated = !!user
   const displaySiteName = customSiteName || systemName
-  const links = dynamicLinks.length > 0 ? dynamicLinks : navLinks
+  const links = getTopNavEntries(
+    dynamicLinks.length > 0 ? dynamicLinks : navLinks
+  )
 
   let logoContent: ReactNode = (
     <HeaderLogo
@@ -239,12 +242,12 @@ export function PublicHeader(props: PublicHeaderProps) {
 
             {/* Desktop nav */}
             <div className='hidden min-w-0 items-center gap-0.5 lg:flex'>
-              {links.map((link) => {
+              {links.map(({ link, key }) => {
                 const isActive = pathname === link.href
                 if (link.external) {
                   return (
                     <a
-                      key={`${link.title}:${link.href}`}
+                      key={key}
                       href={link.href}
                       title={t(link.title)}
                       target='_blank'
@@ -263,7 +266,7 @@ export function PublicHeader(props: PublicHeaderProps) {
                 }
                 return (
                   <Link
-                    key={`${link.title}:${link.href}`}
+                    key={key}
                     to={link.href}
                     title={t(link.title)}
                     disabled={link.disabled}
@@ -361,7 +364,7 @@ export function PublicHeader(props: PublicHeaderProps) {
       >
         <div className='flex h-full flex-col justify-between px-8 pt-20 pb-10'>
           <nav className='flex flex-col gap-1'>
-            {links.map((link, i) => {
+            {links.map(({ link, key }, i) => {
               const isActive = pathname === link.href
               const linkClassName = cn(
                 'flex items-center gap-3 py-3 text-base font-medium tracking-tight transition-all duration-500 ease-[cubic-bezier(0.16,1,0.3,1)]',
@@ -377,7 +380,7 @@ export function PublicHeader(props: PublicHeaderProps) {
               if (link.external) {
                 return (
                   <a
-                    key={`${link.title}:${link.href}`}
+                    key={key}
                     href={link.href}
                     target='_blank'
                     rel='noopener noreferrer'
@@ -393,7 +396,7 @@ export function PublicHeader(props: PublicHeaderProps) {
               }
               return (
                 <Link
-                  key={`${link.title}:${link.href}`}
+                  key={key}
                   to={link.href}
                   disabled={link.disabled}
                   onClick={(event) => handleNavLinkClick(event, link, true)}

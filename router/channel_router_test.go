@@ -34,6 +34,14 @@ func TestChannelStatusRoutesUseExpectedPermissions(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodPut, "/", authz.ChannelWrite, controller.UpdateChannel)
 }
 
+func TestChannelModelTestRoutesUseRootOnlyUpstreamInvokePermission(t *testing.T) {
+	assertChannelRoutePermission(t, http.MethodGet, "/test", authz.ChannelUpstreamInvoke, controller.TestAllChannels)
+	assertChannelRoutePermission(t, http.MethodGet, "/test/:id", authz.ChannelUpstreamInvoke, controller.TestChannel)
+	assertChannelRoutePermission(t, http.MethodGet, "/update_balance", authz.ChannelOperate, controller.UpdateAllChannelsBalance)
+	assertChannelRoutePermission(t, http.MethodGet, "/update_balance/:id", authz.ChannelOperate, controller.UpdateChannelBalance)
+	assertChannelRoutePermission(t, http.MethodGet, "/fetch_models/:id", authz.ChannelOperate, controller.FetchUpstreamModels)
+}
+
 func TestChannelDeleteRoutesUseSensitiveWritePermission(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodDelete, "/:id", authz.ChannelSensitiveWrite, controller.DeleteChannel)
 	assertChannelRoutePermission(t, http.MethodPost, "/batch", authz.ChannelSensitiveWrite, controller.DeleteChannelBatch)

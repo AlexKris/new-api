@@ -69,7 +69,7 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 			}
 		}
 	})
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}, &model.GroupManagerScope{}))
 	require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.AuditLog{}))
 	versionQuery := "SELECT version()"
 	if dialect == "sqlite" {
@@ -167,6 +167,7 @@ func TestManageUserDemoteAdvancesAuthVersionAndRevokesSessionsOnce(t *testing.T)
 		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
 	}
 	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&model.GroupManagerScope{UserId: user.Id, GroupName: "stale-admin-scope"}).Error)
 	for _, sid := range []string{"managed-demote-session-one", "managed-demote-session-two"} {
 		require.NoError(t, db.Create(&model.UserSession{
 			SID: sid, UserID: user.Id, Version: 1, UserAuthVersion: 1,
@@ -198,7 +199,33 @@ func TestManageUserDemoteAdvancesAuthVersionAndRevokesSessionsOnce(t *testing.T)
 		assert.Equal(t, model.UserSessionStatusRevoked, session.Status)
 		assert.Equal(t, "admin_demote", session.RevokedReason)
 	}
+	var scopeCount int64
+	require.NoError(t, db.Model(&model.GroupManagerScope{}).Where("user_id = ?", user.Id).Count(&scopeCount).Error)
+	assert.Zero(t, scopeCount)
 	assert.Equal(t, 1, sessionUpdateCount)
+}
+
+func TestManageUserPromoteClearsManagerScopesInRoleTransaction(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	user := model.User{
+		Username: "managed-promote-user", Password: "password", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
+	}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&model.GroupManagerScope{UserId: user.Id, GroupName: "project"}).Error)
+
+	identity, proof := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"promote"}`, user.Id))})
+	recorder := performVerifiedManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"promote"}`, user.Id), identity, proof)
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+
+	var updated model.User
+	require.NoError(t, db.First(&updated, user.Id).Error)
+	assert.Equal(t, common.RoleAdminUser, updated.Role)
+	assert.EqualValues(t, 2, updated.AuthVersion)
+	var scopeCount int64
+	require.NoError(t, db.Model(&model.GroupManagerScope{}).Where("user_id = ?", user.Id).Count(&scopeCount).Error)
+	assert.Zero(t, scopeCount)
 }
 
 func TestManageUserDeleteReturnsImmediatelyAndUnknownActionFails(t *testing.T) {

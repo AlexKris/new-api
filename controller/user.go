@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -17,14 +20,14 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-
-	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
+
+var adminPermUpdateAfterUserLockHook func(userID int)
 
 type LoginRequest struct {
 	Username          string `json:"username"`
@@ -201,6 +204,11 @@ func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBu
 	service.WriteRefreshCookie(c, bundle.RefreshToken)
 	setAuthNoStore(c)
 	recordLoginAudit(user, c)
+	selfData, err := buildSelfUserData(user, user.Role)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"message": "",
 		"success": true,
@@ -209,7 +217,7 @@ func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBu
 			"token_type":        bundle.TokenType,
 			"access_expires_at": bundle.AccessExpiresAt,
 			"session":           bundle.Session,
-			"user":              buildSelfUserData(user),
+			"user":              selfData,
 		},
 	})
 }
@@ -290,42 +298,6 @@ func Register(c *gin.Context) {
 		}
 		common.ApiError(c, err)
 		return
-	}
-
-	// 获取插入后的用户ID
-	var insertedUser model.User
-	if err := model.DB.Where("username = ?", cleanUser.Username).First(&insertedUser).Error; err != nil {
-		common.ApiErrorT(c, "User registration failed or user ID retrieval failed")
-		return
-	}
-	// 生成默认令牌
-	if constant.GenerateDefaultToken {
-		key, err := common.GenerateKey()
-		if err != nil {
-			common.ApiErrorT(c, "Failed to generate default token")
-			common.SysLog(common.LogText("failed to generate token key: %s", err.Error()))
-			return
-		}
-		// 生成默认令牌
-		token := model.Token{
-			UserId:             insertedUser.Id, // 使用插入后的用户ID
-			Name:               i18n.T(c, i18n.MsgUserDefaultTokenName, map[string]any{"Username": cleanUser.Username}),
-			Key:                key,
-			CreatedTime:        common.GetTimestamp(),
-			AccessedTime:       common.GetTimestamp(),
-			ExpiredTime:        -1,     // 永不过期
-			RemainQuota:        500000, // 示例额度
-			UnlimitedQuota:     true,
-			ModelLimitsEnabled: false,
-		}
-		token.AllowUserQuotaQuery = true
-		if setting.DefaultUseAutoGroup {
-			token.Group = "auto"
-		}
-		if err := token.Insert(); err != nil {
-			common.ApiErrorT(c, "Failed to create default token")
-			return
-		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -466,19 +438,23 @@ func GetAffCode(c *gin.Context) {
 
 func GetSelf(c *gin.Context) {
 	id := c.GetInt("id")
-	userRole := c.GetInt("role")
 	user, err := model.GetSelfUserById(id)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	responseData := buildSelfUserData(user)
 	// The authenticated role is loaded from GetUserCache. It should equal the
-	// row role, but use it for capabilities so GetSelf and login/refresh remain
-	// consistent with the authorization decision made for this request.
-	permissions := calculateUserPermissions(userRole)
-	permissions["admin_permissions"] = authz.Capabilities(id, userRole)
-	responseData["permissions"] = permissions
+	// row role, but use it for capabilities so GetSelf remains consistent with
+	// the authorization decision made for this request.
+	responseData, err := buildSelfUserData(user, c.GetInt("role"))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"code":    "AUTH_INTERNAL_ERROR",
+			"message": "Database error, please contact the administrator",
+		})
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -490,11 +466,22 @@ func GetSelf(c *gin.Context) {
 
 // buildSelfUserData is the single safe dashboard-user DTO used by GetSelf,
 // login and refresh. It intentionally excludes password, management PAT and
-// administrator-only remarks.
-func buildSelfUserData(user *model.User) map[string]any {
+// administrator-only remarks. Group-manager membership lookup fails closed on
+// database errors instead of silently returning false.
+func buildSelfUserData(user *model.User, permissionRole int) (map[string]any, error) {
 	userSetting := user.GetSetting()
-	permissions := calculateUserPermissions(user.Role)
-	permissions["admin_permissions"] = authz.Capabilities(user.Id, user.Role)
+	permissions := calculateUserPermissions(permissionRole)
+	permissions["admin_permissions"] = authz.Capabilities(user.Id, permissionRole)
+	managedGroupUsage := false
+	if permissionRole == common.RoleCommonUser {
+		var err error
+		managedGroupUsage, err = model.HasGroupManagerScopes(user.Id)
+		if err != nil {
+			common.SysLog(common.LogText("failed to load managed groups for user %d: %v", user.Id, err))
+			return nil, err
+		}
+	}
+	permissions["managed_group_usage"] = managedGroupUsage
 	return map[string]any{
 		"id":                user.Id,
 		"username":          user.Username,
@@ -522,7 +509,128 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"stripe_customer":   user.StripeCustomer,
 		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
 		"permissions":       permissions,
+	}, nil
+}
+
+type managedGroupsRequest struct {
+	Groups []string `json:"groups"`
+}
+
+func GetManagedGroups(c *gin.Context) {
+	userID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || userID <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
 	}
+	user, err := model.GetUserById(userID, false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if user.Role != common.RoleCommonUser {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Managed groups can only be assigned to common users."})
+		return
+	}
+	groups, err := service.GetManagedGroupScope(userID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"groups": groups})
+}
+
+func UpdateManagedGroups(c *gin.Context) {
+	userID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || userID <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	var request managedGroupsRequest
+	if err := c.ShouldBindJSON(&request); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	current, err := service.GetManagedGroupScope(userID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	currentSet := make(map[string]struct{}, len(current))
+	for _, group := range current {
+		currentSet[group] = struct{}{}
+	}
+	activeGroups := ratio_setting.GetGroupRatioCopy()
+	activeGroupByFold := make(map[string]string, len(activeGroups))
+	conflictingActiveGroups := make(map[string]struct{})
+	for activeGroup := range activeGroups {
+		comparisonKey := strings.ToLower(strings.TrimSpace(activeGroup))
+		if existing, ok := activeGroupByFold[comparisonKey]; ok && existing != activeGroup {
+			conflictingActiveGroups[comparisonKey] = struct{}{}
+			continue
+		}
+		activeGroupByFold[comparisonKey] = activeGroup
+	}
+	normalized := make([]string, 0, len(request.Groups))
+	seen := make(map[string]struct{}, len(request.Groups))
+	for _, rawGroup := range request.Groups {
+		group := strings.TrimSpace(rawGroup)
+		if group == "" || strings.EqualFold(group, "auto") || utf8.RuneCountInString(group) > 64 {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		comparisonKey := strings.ToLower(group)
+		if _, exists := seen[comparisonKey]; exists {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		if _, conflict := conflictingActiveGroups[comparisonKey]; conflict {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		if _, active := activeGroups[group]; !active {
+			if _, alreadyBound := currentSet[group]; !alreadyBound {
+				common.ApiErrorT(c, "Invalid parameters")
+				return
+			}
+		}
+		seen[comparisonKey] = struct{}{}
+		normalized = append(normalized, group)
+	}
+	sort.Strings(normalized)
+	result, err := model.ReplaceGroupManagerScopes(userID, normalized)
+	if err != nil {
+		var conflict *model.GroupManagerScopeConflictError
+		if errors.As(err, &conflict) {
+			c.JSON(http.StatusConflict, gin.H{
+				"success": false,
+				"code":    "GROUP_MANAGER_HAS_TOKENS",
+				"message": "Delete all API tokens owned by this user before assigning managed groups.",
+				"data":    gin.H{"tokens": conflict.Tokens},
+			})
+			return
+		}
+		common.ApiError(c, err)
+		return
+	}
+	if result.Changed {
+		recordManageAuditFor(c, userID, "user.managed_groups_update", map[string]any{
+			"from":                  result.Before,
+			"to":                    result.After,
+			"revoked_access_tokens": result.RevokedAccessTokens,
+		})
+		if err := model.PublishUserAuthCache(userID); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if _, err := model.RevokeAllUserSessions(userID, "managed_groups_changed"); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if err := model.InvalidateUserTokensCache(userID); err != nil {
+			common.SysLog(common.LogText("failed to invalidate tokens cache for user %d: %s", userID, err.Error()))
+		}
+	}
+	common.ApiSuccess(c, gin.H{"groups": result.After})
 }
 
 // 计算用户权限的辅助函数
@@ -697,13 +805,43 @@ func UpdateUser(c *gin.Context) {
 		auditParams["admin_permissions_updated"] = updatedUser.AdminPermissions != nil
 	}
 	authzTouched := false
+	var revokedAccessTokens int64
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
-		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
+		revokedFromEdit, err := updatedUser.EditWithTxAndRevoke(tx, updatePassword)
+		if err != nil {
 			return err
+		}
+		revokedAccessTokens += revokedFromEdit
+		if adminPermUpdateAfterUserLockHook != nil && updatedUser.AdminPermissions != nil {
+			adminPermUpdateAfterUserLockHook(updatedUser.Id)
+		}
+		var beforePerms []string
+		if originUser.Role >= common.RoleAdminUser && updatedUser.AdminPermissions != nil {
+			beforePerms, err = authz.EffectivePermissionsInTx(tx, updatedUser.Id, originUser.Role)
+			if err != nil {
+				return err
+			}
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
 		authzTouched = touched
-		return err
+		if err != nil {
+			return err
+		}
+		if originUser.Role >= common.RoleAdminUser && updatedUser.AdminPermissions != nil {
+			afterPerms, err := authz.EffectivePermissionsInTx(tx, updatedUser.Id, originUser.Role)
+			if err != nil {
+				return err
+			}
+			if !slices.Equal(beforePerms, afterPerms) {
+				nextVer, revokedFromPerms, err := model.RevokeUserCredentialsInTx(tx, updatedUser.Id)
+				if err != nil {
+					return err
+				}
+				updatedUser.AuthVersion = nextVer
+				revokedAccessTokens += revokedFromPerms
+			}
+		}
+		return nil
 	}); err != nil {
 		common.ApiError(c, err)
 		return
@@ -719,10 +857,16 @@ func UpdateUser(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
+		if err := model.InvalidateUserTokensCache(updatedUser.Id); err != nil {
+			common.SysLog(common.LogText("failed to invalidate tokens cache for user %d: %s", updatedUser.Id, err.Error()))
+		}
 	}
 	if err := model.PublishUserAuthCache(updatedUser.Id); err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if revokedAccessTokens > 0 {
+		auditParams["revoked_access_tokens"] = revokedAccessTokens
 	}
 	recordManageAuditFor(c, updatedUser.Id, "user.update", auditParams)
 	c.JSON(http.StatusOK, gin.H{
@@ -1184,25 +1328,37 @@ func ManageUser(c *gin.Context) {
 	if authorization == nil {
 		return
 	}
-	if req.Action == "demote" {
+	if req.Action == "promote" || req.Action == "demote" {
 		if err := model.DB.Transaction(func(tx *gorm.DB) error {
 			if err := user.UpdateWithTx(tx, false); err != nil {
 				return err
 			}
-			return authz.ClearUserAuthorizationInTx(tx, user.Id)
+			if err := model.DeleteGroupManagerScopesByUserID(tx, user.Id); err != nil {
+				return err
+			}
+			if req.Action == "demote" {
+				return authz.ClearUserAuthorizationInTx(tx, user.Id)
+			}
+			return nil
 		}); err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		if err := authz.ReloadPolicy(); err != nil {
-			common.ApiError(c, err)
-			return
+		if req.Action == "demote" {
+			if err := authz.ReloadPolicy(); err != nil {
+				common.ApiError(c, err)
+				return
+			}
 		}
 		if err := model.PublishUserAuthCache(user.Id); err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		if _, err := model.RevokeAllUserSessions(user.Id, "admin_demote"); err != nil {
+		revokedReason := "admin_promote"
+		if req.Action == "demote" {
+			revokedReason = "admin_demote"
+		}
+		if _, err := model.RevokeAllUserSessions(user.Id, revokedReason); err != nil {
 			common.ApiError(c, err)
 			return
 		}

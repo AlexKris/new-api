@@ -8,6 +8,7 @@ const (
 	ActionWrite          = "write"
 	ActionSensitiveWrite = "sensitive_write"
 	ActionSecretView     = "secret_view"
+	ActionUpstreamInvoke = "upstream_invoke"
 )
 
 var (
@@ -16,6 +17,7 @@ var (
 	ChannelWrite          = Permission{Resource: ResourceChannel, Action: ActionWrite}
 	ChannelSensitiveWrite = Permission{Resource: ResourceChannel, Action: ActionSensitiveWrite}
 	ChannelSecretView     = Permission{Resource: ResourceChannel, Action: ActionSecretView}
+	ChannelUpstreamInvoke = Permission{Resource: ResourceChannel, Action: ActionUpstreamInvoke}
 )
 
 func init() {
@@ -32,7 +34,7 @@ func init() {
 			{
 				Action:         ActionOperate,
 				LabelKey:       "Operate channels",
-				DescriptionKey: "Test channels, refresh balances, and enable/disable individual, batch, or tagged channels.",
+				DescriptionKey: "Refresh balances and enable or disable channels individually, in batches, or by tag.",
 				DefaultRoles:   []string{BuiltInRoleAdmin},
 			},
 			{
@@ -50,6 +52,12 @@ func init() {
 				Action:         ActionSecretView,
 				LabelKey:       "View channel secrets",
 				DescriptionKey: "Reserved for viewing complete channel keys after secure verification.",
+			},
+			{
+				Action:         ActionUpstreamInvoke,
+				LabelKey:       "Run channel model tests",
+				DescriptionKey: "Run real model inference using channel credentials.",
+				RootOnly:       true,
 			},
 		},
 	})

@@ -304,6 +304,8 @@ const SENSITIVE_FORM_FIELDS = [
   'tls_insecure_skip_verify',
   'pass_through_body_enabled',
   'responses_websocket_enabled',
+  'data_masking_policy',
+  'bill_by_mapped_model',
   'system_prompt',
   'system_prompt_override',
   'allow_service_tier',
@@ -1901,6 +1903,67 @@ export function ChannelMutateDrawer({
     />
   )
 
+  const dataMaskingPolicyItems = [
+    { value: 'unset', label: t('Unset (protected by default)') },
+    { value: 'required', label: t('Required (force masking)') },
+    { value: 'trusted_plaintext', label: t('Trusted plaintext (root only)') },
+  ] as const
+
+  const dataMaskingFields = currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
+    <FormField
+      control={form.control}
+      name='data_masking_policy'
+      render={({ field }) => (
+        <FormItem className='flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between'>
+          <div className='space-y-0.5'>
+            <FormLabel>{t('Data masking policy')}</FormLabel>
+            <FormDescription>
+              {canRevealChannelKey
+                ? t(
+                    'Unset and Required channels stay protected when global masking is in replace mode. Only Trusted plaintext allows protected tokens to skip masking.'
+                  )
+                : t(
+                    'Only root dashboard sessions can change channel data masking policy.'
+                  )}
+            </FormDescription>
+          </div>
+          <Select
+            items={dataMaskingPolicyItems}
+            value={field.value || 'unset'}
+            disabled={sensitiveLocked || !canRevealChannelKey}
+            onValueChange={(value) => {
+              if (
+                value === 'unset' ||
+                value === 'required' ||
+                value === 'trusted_plaintext'
+              ) {
+                field.onChange(value)
+              }
+            }}
+          >
+            <FormControl>
+              <SelectTrigger
+                className='w-full sm:w-60'
+                aria-label={t('Data masking policy')}
+              >
+                <SelectValue />
+              </SelectTrigger>
+            </FormControl>
+            <SelectContent alignItemWithTrigger={false}>
+              <SelectGroup>
+                {dataMaskingPolicyItems.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </FormItem>
+      )}
+    />
+  )
+
   const thinkingFields = (
     <FormField
       control={form.control}
@@ -2417,12 +2480,45 @@ export function ChannelMutateDrawer({
     </div>
   )
 
+  const billByMappedModelFields = currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
+    <FormField
+      control={form.control}
+      name='bill_by_mapped_model'
+      render={({ field }) => (
+        <FormItem className='border-border/60 flex items-center justify-between gap-4 border-t pt-3'>
+          <div className='space-y-0.5'>
+            <FormLabel>{t('Bill by mapped model')}</FormLabel>
+            <FormDescription>
+              {formValues.pass_through_body_enabled === true
+                ? t('Inactive while Pass Through Body is enabled')
+                : t(
+                    'Charge mapped requests at the target upstream model price instead of the client-requested model'
+                  )}
+            </FormDescription>
+          </div>
+          <FormControl>
+            <Switch
+              disabled={
+                sensitiveLocked ||
+                isSubmitting ||
+                formValues.pass_through_body_enabled === true
+              }
+              checked={field.value === true}
+              onCheckedChange={field.onChange}
+            />
+          </FormControl>
+        </FormItem>
+      )}
+    />
+  )
+
   const modelMappingFields = (
     <div
       role='group'
       aria-label={t('Model Mapping')}
       className={channelConfigurationBlockClassName(
-        configuration.blocks.modelMapping
+        configuration.blocks.modelMapping,
+        'space-y-4'
       )}
     >
       <FormField
@@ -2559,6 +2655,7 @@ export function ChannelMutateDrawer({
           </FormItem>
         )}
       />
+      {billByMappedModelFields}
     </div>
   )
 
@@ -4759,6 +4856,7 @@ export function ChannelMutateDrawer({
                 {ollamaOpenAIChatFields}
                 {thinkingFields}
                 {passthroughFields}
+                {dataMaskingFields}
                 {systemPromptFields}
                 {systemPromptOverrideFields}
               </fieldset>

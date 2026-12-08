@@ -400,6 +400,13 @@ func usageSemanticFromUsage(relayInfo *relaycommon.RelayInfo, usage *dto.Usage) 
 func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) {
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
+	if relayInfo.ResponsesUsageMissing {
+		// Keep estimates diagnostic-only, including when a converter supplies a
+		// local fallback. A non-nil zero usage also prevents nil-use estimation.
+		originUsage = nil
+		billingUsage = &dto.Usage{}
+		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage; token cost was not charged from the local estimate and is pending review"))
+	}
 	if usage == nil {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage"))
 	}
@@ -409,6 +416,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 
 	adminRejectReason := common.GetContextKeyString(ctx, constant.ContextKeyAdminRejectReason)
 	summary := calculateTextQuotaSummary(ctx, relayInfo, billingUsage)
+	if relayInfo.ResponsesUsageMissing {
+		// Independently observed, priced tool calls remain billable. Do not run
+		// token pricing expressions or fall back to the pre-consumed estimate.
+		summary.Quota = composeTieredTextQuota(relayInfo, summary, 0, nil)
+	}
 
 	var tieredResult *billingexpr.TieredResult
 	var tieredTokens billingexpr.TokenParams
@@ -420,7 +432,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if billingUsage == nil && snap != nil && billingexpr.UsesFixedPricingByHash(snap.ExprString, snap.ExprHash) {
 		billingUsage = &dto.Usage{PromptTokens: summary.PromptTokens, CompletionTokens: summary.CompletionTokens, TotalTokens: summary.TotalTokens}
 	}
-	if billingUsage != nil {
+	if billingUsage != nil && !relayInfo.ResponsesUsageMissing {
 		var tieredUsedVars map[string]bool
 		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
 			tieredUsedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
@@ -490,7 +502,27 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	} else {
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
-	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
+	localCountTokens := common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens)
+	appendUsageBillingPathForLog(other, localCountTokens, originUsage)
+	if relayInfo.ResponsesUsageMissing {
+		other.SetAdmin("usage_billing_path", "upstream-usage-missing")
+		other.SetAdmin("token_billing_status", "pending_review")
+	}
+	localCompletionTokens := EstimateRelayCallArchiveCompletionTokens(ctx, relayInfo.UpstreamModelName)
+	if localCompletionTokens == 0 && localCountTokens {
+		localCompletionTokens = summary.CompletionTokens
+	}
+	appendUsageAuditForLog(
+		other,
+		originUsage,
+		localCountTokens,
+		relayInfo.GetEstimatePromptTokens(),
+		localCompletionTokens,
+		common.GetContextKeyString(ctx, constant.ContextKeyUsageAuditLocalCoverage),
+	)
+	if localCompletionTokens > 0 {
+		other.SetPublic("estimated_completion_tokens", localCompletionTokens)
+	}
 	if adminRejectReason != "" {
 		other.SetAdmin("reject_reason", adminRejectReason)
 	}

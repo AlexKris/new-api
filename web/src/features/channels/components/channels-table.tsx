@@ -33,13 +33,13 @@ import { useTranslation } from 'react-i18next'
 import {
   DISABLED_ROW_DESKTOP,
   DISABLED_ROW_MOBILE,
+  DataTableManualSearchInput,
   DataTablePage,
-  useDebouncedColumnFilter,
+  updateManualStringFilter,
   useDataTable,
   useDataTableViewMode,
 } from '@/components/data-table'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import {
   Tooltip,
   TooltipContent,
@@ -178,18 +178,31 @@ export function ChannelsTable() {
   )
   const groupFilter =
     (columnFilters.find((f) => f.id === 'group')?.value as string[]) || []
-  const {
-    value: modelFilter,
-    inputValue: modelFilterInput,
-    onChange: onModelFilterInputChange,
-    onCompositionStart: onModelFilterCompositionStart,
-    onCompositionEnd: onModelFilterCompositionEnd,
-    resetInput: resetModelFilterInput,
-  } = useDebouncedColumnFilter({
-    columnFilters,
-    columnId: 'model',
-    onColumnFiltersChange,
-  })
+  const modelFilterFromUrl =
+    (columnFilters.find((filter) => filter.id === 'model')?.value as string) ||
+    ''
+  const [nameFilterInput, setNameFilterInput] = useState(globalFilter || '')
+  const [modelFilterInput, setModelFilterInput] = useState(modelFilterFromUrl)
+
+  useEffect(() => {
+    setNameFilterInput(globalFilter || '')
+    setModelFilterInput(modelFilterFromUrl)
+  }, [globalFilter, modelFilterFromUrl])
+
+  const commitFilters = () => {
+    const nextNameFilter = nameFilterInput.trim()
+    onGlobalFilterChange?.(nextNameFilter)
+    onColumnFiltersChange((previous) =>
+      updateManualStringFilter(previous, 'model', modelFilterInput)
+    )
+  }
+
+  const resetFilters = () => {
+    setNameFilterInput('')
+    setModelFilterInput('')
+  }
+
+  const modelFilter = modelFilterFromUrl
 
   // Determine whether to use search or regular list API
   const shouldSearch = Boolean(globalFilter?.trim() || modelFilter.trim())
@@ -549,21 +562,32 @@ export function ChannelsTable() {
           afterTable={<ChannelPriorityStatus order={priorityOrder} />}
           toolbarProps={{
             collapsibleOnMobile: true,
-            searchPlaceholder: t('Filter by name, ID, or key...'),
-            searchDebounceMs: 500,
-            onReset: () => {
-              resetModelFilterInput()
-            },
+            customSearch: (
+              <DataTableManualSearchInput
+                placeholder={t('Filter by name, ID, or key...')}
+                aria-label={t('Filter by name, ID, or key...')}
+                value={nameFilterInput}
+                onValueChange={setNameFilterInput}
+                onSubmit={commitFilters}
+                className='w-full sm:w-[200px] lg:w-[240px]'
+              />
+            ),
+            onReset: resetFilters,
             additionalSearch: (
-              <Input
+              <DataTableManualSearchInput
                 placeholder={t('Filter by model...')}
+                aria-label={t('Filter by model...')}
                 value={modelFilterInput}
-                onChange={onModelFilterInputChange}
-                onCompositionStart={onModelFilterCompositionStart}
-                onCompositionEnd={onModelFilterCompositionEnd}
+                onValueChange={setModelFilterInput}
+                onSubmit={commitFilters}
                 className='w-full sm:w-[150px] lg:w-[180px]'
               />
             ),
+            hasAdditionalFilters: Boolean(
+              nameFilterInput.trim() || modelFilterInput.trim()
+            ),
+            onSearch: commitFilters,
+            searchLoading: isFetching,
             filters: [
               {
                 columnId: 'status',

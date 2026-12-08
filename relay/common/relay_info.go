@@ -132,6 +132,15 @@ type RelayInfo struct {
 	ChatToGeminiStreamState any
 	ReceivedResponseCount   int
 	FinalPreConsumedQuota   int // 最终预消耗的配额
+
+	// ResponsesUsageMissing separates absent upstream usage from explicit zero usage.
+	// Local estimates must not settle token charges for these requests.
+	ResponsesUsageMissing bool
+	// TaskUsageMissing marks an immediate task completion whose plugin reported
+	// no usable upstream usage (usage-missing@1). It settles at zero and the
+	// consume log is marked for review instead of charging the estimate.
+	TaskUsageMissing bool
+
 	// ForcePreConsume 为 true 时禁用 BillingSession 的信任额度旁路，
 	// 强制预扣全额。用于异步任务（视频/音乐生成等），因为请求返回后任务仍在运行，
 	// 必须在提交前锁定全额。
@@ -1129,6 +1138,9 @@ type TaskInfo struct {
 	TotalTokens      int             `json:"total_tokens,omitempty"`      // 用于按倍率计费
 	UsageFacts       map[string]any  `json:"usage_facts,omitempty"`
 	PluginState      json.RawMessage `json:"plugin_state,omitempty"`
+	// UsageMissing is set only for an immediate completion of a plugin that
+	// declared usage-missing@1 and reported {usageMissing: true}.
+	UsageMissing bool `json:"-"`
 }
 
 func FailTaskInfo(reason string) *TaskInfo {

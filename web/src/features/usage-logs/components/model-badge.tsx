@@ -37,6 +37,7 @@ import { DetailRow } from './dialogs/log-detail-layout'
 
 interface ModelBadgeProps {
   modelName: string
+  requestModel?: string
   actualModel?: string
   responseModel?: LogOtherData['response_model']
   className?: string
@@ -186,7 +187,7 @@ export function ModelBadge(props: ModelBadgeProps) {
                 {t('Request Model:')}
               </span>
               <span className='truncate font-mono text-xs font-medium'>
-                {props.modelName}
+                {props.requestModel || props.modelName}
               </span>
             </div>
             <div className='flex items-start justify-between gap-3'>

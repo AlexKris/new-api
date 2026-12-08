@@ -196,6 +196,9 @@ func InitOptionMap() {
 
 	common.OptionMapRWMutex.Unlock()
 	loadOptionsFromDatabase()
+	if err := BootstrapServiceGroupsIfNeeded(); err != nil {
+		common.SysError(common.LogText("failed to bootstrap service groups: %s", err.Error()))
+	}
 }
 
 func loadOptionsFromDatabase() {
@@ -221,6 +224,9 @@ func loadOptionsFromDatabase() {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
+	if err := SyncServiceGroupsFromDB(); err != nil {
+		common.SysError(common.LogText("failed to sync service groups: %s", err.Error()))
+	}
 }
 
 func SyncOptions(frequency int) {
@@ -300,7 +306,13 @@ func UpdateOption(key string, value string) error {
 	// otherwise it will execute Update (with all fields).
 	DB.Save(&option)
 	// Update OptionMap
-	return updateOptionMap(key, value)
+	if err := updateOptionMap(key, value); err != nil {
+		return err
+	}
+	if key == "ModelRequestRateLimitGroup" {
+		_ = SyncLegacyRateLimitOptionToServiceGroups(value)
+	}
+	return nil
 }
 
 // UpdateOptionsBulk persists multiple key/value pairs in a single database

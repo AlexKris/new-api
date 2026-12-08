@@ -46,3 +46,22 @@ func TestSetupContextForTokenMalformedAutoGroupsFailsClosed(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []string{}, value)
 }
+
+func TestSetupContextForTokenSetsPayloadRetentionPolicy(t *testing.T) {
+	ctx := newTokenAutoGroupsContext()
+	token := &model.Token{
+		Id:                      1,
+		UserId:                  2,
+		DisablePayloadRetention: true,
+		DataMaskingEnabled:      true,
+	}
+
+	require.NoError(t, SetupContextForToken(ctx, token))
+	assert.True(t, common.GetContextKeyBool(ctx, constant.ContextKeyDisablePayloadRetention))
+	assert.True(t, common.GetContextKeyBool(ctx, constant.ContextKeyDataMaskingEnabled))
+
+	zeroCtx := newTokenAutoGroupsContext()
+	require.NoError(t, SetupContextForToken(zeroCtx, &model.Token{Id: 1, UserId: 2}))
+	assert.False(t, common.GetContextKeyBool(zeroCtx, constant.ContextKeyDisablePayloadRetention))
+	assert.False(t, common.GetContextKeyBool(zeroCtx, constant.ContextKeyDataMaskingEnabled))
+}

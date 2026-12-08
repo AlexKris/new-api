@@ -20,6 +20,8 @@ import { api } from '@/lib/api'
 
 import type {
   FlowQuotaDataItem,
+  ManagedGroupTokenUsageParams,
+  ManagedGroupTokenUsageResponse,
   QuotaDataItem,
   UptimeGroupResult,
 } from './types'
@@ -48,6 +50,18 @@ export async function getUserQuotaDates(
     endpoint,
     { params }
   )
+  return res.data
+}
+
+export async function getManagedGroupTokenUsage(
+  params: ManagedGroupTokenUsageParams
+) {
+  const res = await api.get<{
+    success: boolean
+    data: ManagedGroupTokenUsageResponse
+    code?: string
+    message?: string
+  }>('/api/data/managed-groups/token-usage', { params })
   return res.data
 }
 

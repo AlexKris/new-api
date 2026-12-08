@@ -614,6 +614,14 @@ func (a *TaskAdaptor) ParseResponse(c *gin.Context, resp *http.Response, info *r
 		logger.LogWarn(c, common.LogText("task plugin %s completion usage failed; retaining reserved quota: %v", a.plugin.Meta.Key, err))
 		return response, nil
 	}
+	// usage-missing@1: the vendor finished the work without usable usage. The
+	// submission settles at zero and is logged for review rather than charging
+	// the submission estimate as if it were measured.
+	if values, ok := facts.(map[string]any); ok && a.plugin.Meta.ReportsMissingUsage() && len(values) == 1 && values["usageMissing"] == true {
+		immediate.UsageMissing = true
+		logger.LogWarn(c, common.LogText("task plugin %s reported missing upstream usage; settling at zero pending review", a.plugin.Meta.Key))
+		return response, nil
+	}
 	if err := a.applyCompletionUsageFacts(immediate, facts, info.UpstreamModelName, info.OriginModelName); err != nil {
 		logger.LogWarn(c, common.LogText("task plugin %s completion usage rejected; retaining reserved quota: %v", a.plugin.Meta.Key, err))
 	}
@@ -1730,6 +1738,9 @@ func (a *TaskAdaptor) validatedCompletionUsageFacts(facts any, models ...string)
 	}
 	validated := make(map[string]any, len(values))
 	for key, value := range values {
+		if key == "usageMissing" {
+			return nil, fmt.Errorf("usageMissing must be the only member of an immediate completion's usage and requires %s", pluginruntime.CapabilityUsageMissing)
+		}
 		validated[key] = value
 		if schema, declared := usageSchema[key]; declared {
 			number, err := validateUsageValue(value, schema)

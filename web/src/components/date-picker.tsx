@@ -43,12 +43,14 @@ type DatePickerProps = {
   selected: Date | undefined
   onSelect: (date: Date | undefined) => void
   placeholder?: string
+  ariaLabel?: string
 }
 
 export function DatePicker({
   selected,
   onSelect,
   placeholder,
+  ariaLabel,
 }: DatePickerProps) {
   const { t, i18n } = useTranslation()
   const placeholderText = placeholder ?? t('Pick a date')
@@ -60,6 +62,7 @@ export function DatePicker({
         render={
           <Button
             variant='outline'
+            aria-label={ariaLabel}
             data-empty={!selected}
             className='data-[empty=true]:text-muted-foreground w-[240px] justify-start text-start font-normal'
           />

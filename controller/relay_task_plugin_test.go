@@ -38,6 +38,8 @@ type taskSubmissionTestBilling struct {
 	refunds    int
 }
 
+func (b *taskSubmissionTestBilling) ReserveStreamingQuota(int) error { return nil }
+
 func (b *taskSubmissionTestBilling) Settle(int) error {
 	*b.events = append(*b.events, "settle")
 	if b.onSettle != nil {
@@ -540,20 +542,33 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 `
 	plugin, err := pluginruntime.CompilePlugin(source, pluginruntime.Options{})
 	require.NoError(t, err)
+	missingUsagePlugin, err := pluginruntime.CompilePlugin(strings.Replace(source, `fetchMode:"per_task",`, `fetchMode:"per_task",requiredCapabilities:["usage-missing@1"],`, 1), pluginruntime.Options{})
+	require.NoError(t, err)
 	for index, tc := range []struct {
 		name, status string
 		actual       any
 		count        float64
+		// usage replaces the vendor usage object; declared runs the plugin
+		// that declares usage-missing@1.
+		usage    map[string]any
+		declared bool
 	}{
-		{"partial", "SUCCESS", 2, 2}, {"zero", "SUCCESS", 0, 0}, {"larger", "SUCCESS", 6, 6},
-		{"invalid usage", "SUCCESS", -1, 4}, {"expression failure", "SUCCESS", 7, 4}, {"negative result", "SUCCESS", 8, 4}, {"missing usage", "SUCCESS", nil, 4}, {"failed", "FAILURE", 9, 0},
+		{name: "partial", status: "SUCCESS", actual: 2, count: 2}, {name: "zero", status: "SUCCESS", actual: 0, count: 0}, {name: "larger", status: "SUCCESS", actual: 6, count: 6},
+		{name: "invalid usage", status: "SUCCESS", actual: -1, count: 4}, {name: "expression failure", status: "SUCCESS", actual: 7, count: 4}, {name: "negative result", status: "SUCCESS", actual: 8, count: 4}, {name: "missing usage", status: "SUCCESS", count: 4}, {name: "failed", status: "FAILURE", actual: 9, count: 0},
+		{name: "reported missing usage", status: "SUCCESS", count: 4, usage: map[string]any{"usageMissing": true}, declared: true},
+		{name: "reported missing usage without capability", status: "SUCCESS", count: 4, usage: map[string]any{"usageMissing": true}},
+		{name: "missing usage mixed with facts", status: "SUCCESS", count: 4, usage: map[string]any{"usageMissing": true, "units": 2}, declared: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			pendingReview := tc.declared && len(tc.usage) == 1
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				body := map[string]any{"status": tc.status}
 				if tc.actual != nil {
 					body["usage"] = map[string]any{"units": tc.actual}
+				}
+				if tc.usage != nil {
+					body["usage"] = tc.usage
 				}
 				encoded, err := common.Marshal(body)
 				if err != nil {
@@ -571,7 +586,11 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			c.Set("group", "default")
 			c.Set("username", user.Username)
 			c.Set("task_request", map[string]any{"model": "document-model"})
-			c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Plugin: plugin})
+			pinned := plugin
+			if tc.declared {
+				pinned = missingUsagePlugin
+			}
+			c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Plugin: pinned})
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, "document-model")
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
 			common.SetContextKey(c, constant.ContextKeyChannelId, ch.Id)
@@ -589,6 +608,10 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			require.Nil(t, taskErr)
 			require.NotNil(t, outcome)
 			want := common.QuotaRound(tc.count * 0.01 * common.QuotaPerUnit)
+			if pendingReview {
+				// The submission estimate is never charged as measured usage.
+				want = 0
+			}
 			assert.Equal(t, want, outcome.Result.Quota)
 			assert.Equal(t, want, info.PriceData.Quota)
 			var stored model.Task
@@ -610,8 +633,20 @@ export function buildQueryRequest(){throw new Error("completed submissions must 
 			assert.Equal(t, want, logs[0].Quota)
 			var other map[string]any
 			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
-			if tc.status == "SUCCESS" {
-				assert.Equal(t, tc.count, other["usage_facts"].(map[string]any)["units"])
+			adminInfo, _ := other["admin_info"].(map[string]any)
+			if pendingReview {
+				assert.NotContains(t, other, "usage_facts")
+				assert.Contains(t, logs[0].Content, "Upstream returned no usage; token cost was not charged from the local estimate and is pending review")
+				assert.NotContains(t, logs[0].Content, "Billing parameters")
+				require.NotNil(t, adminInfo)
+				assert.Equal(t, "pending_review", adminInfo["token_billing_status"])
+				assert.Equal(t, "upstream-usage-missing", adminInfo["usage_billing_path"])
+				assert.Equal(t, tc.count, adminInfo["estimated_usage_facts"].(map[string]any)["units"])
+			} else {
+				assert.NotContains(t, adminInfo, "token_billing_status")
+				if tc.status == "SUCCESS" {
+					assert.Equal(t, tc.count, other["usage_facts"].(map[string]any)["units"])
+				}
 			}
 			assert.False(t, c.Writer.Written(), "presentation must follow persistence and settlement")
 			require.NoError(t, info.Billing.Settle(want))

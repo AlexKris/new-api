@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -37,7 +38,7 @@ type Channel struct {
 	Balance            float64 `json:"balance"` // in USD
 	BalanceUpdatedTime int64   `json:"balance_updated_time" gorm:"bigint"`
 	Models             string  `json:"models"`
-	Group              string  `json:"group" gorm:"type:varchar(64);default:'default'"`
+	Group              string  `json:"group" gorm:"type:varchar(255);default:'default'"`
 	UsedQuota          int64   `json:"used_quota" gorm:"bigint;default:0"`
 	ModelMapping       *string `json:"model_mapping" gorm:"type:text"`
 	//MaxInputTokens     *int    `json:"max_input_tokens" gorm:"default:0"`
@@ -60,6 +61,21 @@ type Channel struct {
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
+
+var channelMaskingPolicyVersion atomic.Int64
+
+// ChannelMaskingPolicyVersion returns a monotonically increasing process-local
+// version bumped on every local channel data-masking policy mutation.
+func ChannelMaskingPolicyVersion() int64 {
+	return channelMaskingPolicyVersion.Load()
+}
+
+// BumpChannelMaskingPolicyVersion notifies long-lived WebSocket handlers
+// (such as OpenAI Realtime) to immediately re-verify channel policy on the
+// next frame instead of waiting for the periodic recheck interval.
+func BumpChannelMaskingPolicyVersion() {
+	channelMaskingPolicyVersion.Add(1)
+}
 
 type ChannelInfo struct {
 	IsMultiKey             bool                  `json:"is_multi_key"`                        // 是否多Key模式
@@ -181,7 +197,12 @@ func (c ChannelInfo) Value() (driver.Value, error) {
 
 // Scan implements sql.Scanner interface
 func (c *ChannelInfo) Scan(value any) error {
-	return common.Unmarshal(jsonScanBytes(value), c)
+	data := jsonScanBytes(value)
+	if len(data) == 0 {
+		*c = ChannelInfo{}
+		return nil
+	}
+	return common.Unmarshal(data, c)
 }
 
 func (channel *Channel) GetKeys() []string {
@@ -455,32 +476,89 @@ func GetChannelById(id int, selectAll bool) (*Channel, error) {
 }
 
 func BatchInsertChannels(channels []Channel) error {
+	return BatchInsertChannelsWithMaskingAudit(channels, "", SecurityAuditContext{})
+}
+
+// BatchInsertChannelsWithMaskingAudit atomically inserts channels, their
+// abilities, channel groups, and—when an explicit non-unset masking policy was
+// authorized—the durable plaintext-free SecurityAuditOutbox rows referencing
+// each real inserted channel ID inside ONE primary-DB transaction.
+func BatchInsertChannelsWithMaskingAudit(channels []Channel, maskingPolicy string, auditCtx SecurityAuditContext) error {
 	if len(channels) == 0 {
 		return nil
 	}
-	tx := DB.Begin()
-	if tx.Error != nil {
-		return tx.Error
+	writeAudit := maskingPolicy != "" && maskingPolicy != dto.ChannelDataMaskingPolicyUnset
+	if writeAudit && !dto.IsValidChannelDataMaskingPolicy(maskingPolicy) {
+		return common.NewMessage("Invalid parameters")
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
+	if writeAudit && maskingPolicy == dto.ChannelDataMaskingPolicyTrustedPlaintext && !common.IsDataMaskingExplicitExemptionEnabled() {
+		return ErrDataMaskingExplicitExemptionDisabled
+	}
+	expectedPolicy := dto.ChannelDataMaskingPolicyUnset
+	if writeAudit {
+		expectedPolicy = maskingPolicy
+	}
+	for i := range channels {
+		chPolicy, err := channels[i].EffectiveDataMaskingPolicy()
+		if err != nil || chPolicy != expectedPolicy {
+			return common.NewMessage("Invalid parameters")
 		}
-	}()
-
-	for _, chunk := range lo.Chunk(channels, 50) {
-		if err := tx.Create(&chunk).Error; err != nil {
-			tx.Rollback()
-			return err
-		}
-		for _, channel_ := range chunk {
-			if err := channel_.AddAbilities(tx); err != nil {
-				tx.Rollback()
+	}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(channels); start += 50 {
+			end := min(start+50, len(channels))
+			chunk := channels[start:end]
+			if err := tx.Create(&chunk).Error; err != nil {
 				return err
 			}
+			for i := range chunk {
+				channel_ := &chunk[i]
+				if err := channel_.AddAbilities(tx); err != nil {
+					return err
+				}
+				if err := SyncChannelGroupsForChannelTx(tx, channel_.Id, channel_.Group); err != nil {
+					return err
+				}
+				if writeAudit {
+					payloadBytes, marshalErr := common.Marshal(map[string]any{
+						"channel_id": channel_.Id,
+						"from_mode":  dto.ChannelDataMaskingPolicyUnset,
+						"to_mode":    maskingPolicy,
+					})
+					if marshalErr != nil {
+						return marshalErr
+					}
+					if auditErr := RecordSecurityAuditSync(tx, SecurityAuditEntry{
+						Category:    AuditCategorySecurity,
+						Action:      "channel.data_masking_policy_update",
+						EntityType:  "channel",
+						EntityId:    channel_.Id,
+						ActorUserId: auditCtx.ActorUserId,
+						ActorRole:   auditCtx.ActorRole,
+						FromMode:    dto.ChannelDataMaskingPolicyUnset,
+						ToMode:      maskingPolicy,
+						AuthMethod:  auditCtx.AuthMethod,
+						Ip:          auditCtx.Ip,
+						UserAgent:   auditCtx.UserAgent,
+						Method:      auditCtx.Method,
+						Route:       auditCtx.Route,
+						RequestId:   auditCtx.RequestId,
+						Payload:     string(payloadBytes),
+					}); auditErr != nil {
+						return auditErr
+					}
+				}
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	return tx.Commit().Error
+	if writeAudit {
+		BumpChannelMaskingPolicyVersion()
+	}
+	return nil
 }
 
 func BatchDeleteChannels(ids []int) (int64, error) {
@@ -501,6 +579,10 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 		}
 		deletedCount += result.RowsAffected
 		if err := tx.Where("channel_id in (?)", chunk).Delete(&Ability{}).Error; err != nil {
+			tx.Rollback()
+			return 0, err
+		}
+		if err := DeleteChannelGroupsByChannelIDsTx(tx, chunk); err != nil {
 			tx.Rollback()
 			return 0, err
 		}
@@ -557,7 +639,10 @@ func (channel *Channel) Insert() error {
 		return err
 	}
 	err = channel.AddAbilities(nil)
-	return err
+	if err != nil {
+		return err
+	}
+	return SyncChannelGroupsForChannelTx(nil, channel.Id, channel.Group)
 }
 
 func (channel *Channel) Update() error {
@@ -606,7 +691,196 @@ func (channel *Channel) Update() error {
 	}
 	DB.Model(channel).First(channel, "id = ?", channel.Id)
 	err = channel.UpdateAbilities(nil)
-	return err
+	if err != nil {
+		return err
+	}
+	return SyncChannelGroupsForChannelTx(nil, channel.Id, channel.Group)
+}
+
+// UpdateMultiKeyFields updates ONLY multi-key maintenance columns (key, status,
+// channel_info) and synchronized ability enabled state inside a transaction,
+// NEVER writing setting/other_settings back from a stale snapshot so concurrent
+// root data-masking policy revocations cannot be overwritten.
+func (channel *Channel) UpdateMultiKeyFields() error {
+	if channel == nil || channel.Id <= 0 {
+		return errors.New("invalid channel")
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var locked Channel
+		if err := lockForUpdate(tx).Select("id", "status", "key", "channel_info").Where("id = ?", channel.Id).First(&locked).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&Channel{}).
+			Where("id = ?", channel.Id).
+			Select("key", "status", "channel_info", "other_info").
+			Updates(map[string]any{
+				"key":          channel.Key,
+				"status":       channel.Status,
+				"channel_info": channel.ChannelInfo,
+				"other_info":   channel.OtherInfo,
+			}).Error; err != nil {
+			return err
+		}
+		if locked.Status != channel.Status {
+			if err := tx.Model(&Ability{}).
+				Where("channel_id = ?", channel.Id).
+				Update("enabled", channel.Status == common.ChannelStatusEnabled).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// UpdateWithDataMaskingPolicy updates the channel inside a single primary-DB
+// transaction under a row lock. When policySpecified is false, any existing
+// data_masking_policy and data_masking_enabled values in the locked DB row are
+// preserved so concurrent ordinary edits cannot overwrite a root policy change.
+// When policySpecified is true and the normalized policy changes, a durable
+// plaintext-free SecurityAuditOutbox event is persisted in the same transaction.
+func (channel *Channel) UpdateWithDataMaskingPolicy(policySpecified bool, newPolicy string, auditCtx SecurityAuditContext) (bool, string, error) {
+	if policySpecified && !dto.IsValidChannelDataMaskingPolicy(newPolicy) {
+		return false, "", common.NewMessage("Invalid parameters")
+	}
+	if channel.ChannelInfo.IsMultiKey {
+		var keyStr string
+		if channel.Key != "" {
+			keyStr = channel.Key
+		} else if existing, err := GetChannelById(channel.Id, true); err == nil {
+			keyStr = existing.Key
+		}
+		keys := []string{}
+		if keyStr != "" {
+			trimmed := strings.TrimSpace(keyStr)
+			if strings.HasPrefix(trimmed, "[") {
+				var arr []json.RawMessage
+				if err := common.Unmarshal([]byte(trimmed), &arr); err == nil {
+					keys = make([]string, len(arr))
+					for i, v := range arr {
+						keys[i] = string(v)
+					}
+				}
+			}
+			if len(keys) == 0 {
+				for line := range strings.SplitSeq(strings.Trim(keyStr, "\n"), "\n") {
+					if strings.TrimSpace(line) != "" {
+						keys = append(keys, line)
+					}
+				}
+			}
+		}
+		channel.ChannelInfo.MultiKeySize = len(keys)
+		if channel.ChannelInfo.MultiKeyStatusList != nil {
+			for idx := range channel.ChannelInfo.MultiKeyStatusList {
+				if idx >= channel.ChannelInfo.MultiKeySize {
+					delete(channel.ChannelInfo.MultiKeyStatusList, idx)
+				}
+			}
+		}
+	}
+
+	var changed bool
+	var beforePolicy string
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var current Channel
+		if err := lockForUpdate(tx).Select("id", "setting").Where("id = ?", channel.Id).First(&current).Error; err != nil {
+			return err
+		}
+		curSetting, curErr := current.ParseSetting()
+		if curErr == nil {
+			beforePolicy = curSetting.EffectiveDataMaskingPolicy()
+		} else {
+			beforePolicy = dto.ChannelDataMaskingPolicyCorrupted
+		}
+
+		if channel.Setting != nil {
+			reqSetting, reqErr := channel.ParseSetting()
+			if reqErr != nil {
+				return reqErr
+			}
+			if policySpecified {
+				changed = curErr != nil || beforePolicy != newPolicy
+				if changed && newPolicy == dto.ChannelDataMaskingPolicyTrustedPlaintext && !common.IsDataMaskingExplicitExemptionEnabled() {
+					return ErrDataMaskingExplicitExemptionDisabled
+				}
+				reqSetting.DataMaskingPolicy = newPolicy
+				reqSetting.DataMaskingEnabled = newPolicy == dto.ChannelDataMaskingPolicyRequired
+			} else if curErr == nil {
+				// Preserve locked DB masking policy when caller omitted policy fields.
+				reqSetting.DataMaskingPolicy = curSetting.DataMaskingPolicy
+				reqSetting.DataMaskingEnabled = curSetting.DataMaskingEnabled
+			} else {
+				return curErr
+			}
+			raw, marshalErr := common.Marshal(reqSetting)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			settingStr := string(raw)
+			channel.Setting = &settingStr
+		} else if policySpecified {
+			reqSetting := curSetting
+			changed = curErr != nil || beforePolicy != newPolicy
+			if changed && newPolicy == dto.ChannelDataMaskingPolicyTrustedPlaintext && !common.IsDataMaskingExplicitExemptionEnabled() {
+				return ErrDataMaskingExplicitExemptionDisabled
+			}
+			reqSetting.DataMaskingPolicy = newPolicy
+			reqSetting.DataMaskingEnabled = newPolicy == dto.ChannelDataMaskingPolicyRequired
+			raw, marshalErr := common.Marshal(reqSetting)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			settingStr := string(raw)
+			channel.Setting = &settingStr
+		}
+
+		if err := tx.Model(channel).Updates(channel).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(channel).First(channel, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		if err := channel.UpdateAbilities(tx); err != nil {
+			return err
+		}
+		if err := SyncChannelGroupsForChannelTx(tx, channel.Id, channel.Group); err != nil {
+			return err
+		}
+		if changed {
+			payloadBytes, _ := common.Marshal(map[string]any{
+				"channel_id": channel.Id,
+				"from_mode":  beforePolicy,
+				"to_mode":    newPolicy,
+			})
+			if err := RecordSecurityAuditSync(tx, SecurityAuditEntry{
+				Category:    AuditCategorySecurity,
+				Action:      "channel.data_masking_policy_update",
+				EntityType:  "channel",
+				EntityId:    channel.Id,
+				ActorUserId: auditCtx.ActorUserId,
+				ActorRole:   auditCtx.ActorRole,
+				FromMode:    beforePolicy,
+				ToMode:      newPolicy,
+				AuthMethod:  auditCtx.AuthMethod,
+				Ip:          auditCtx.Ip,
+				UserAgent:   auditCtx.UserAgent,
+				Method:      auditCtx.Method,
+				Route:       auditCtx.Route,
+				RequestId:   auditCtx.RequestId,
+				Payload:     string(payloadBytes),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, beforePolicy, err
+	}
+	if changed {
+		BumpChannelMaskingPolicyVersion()
+	}
+	return changed, beforePolicy, nil
 }
 
 func (channel *Channel) UpdateResponseTime(responseTime int64) {
@@ -635,6 +909,7 @@ func (channel *Channel) Delete() error {
 	if err != nil {
 		return err
 	}
+	_ = DeleteChannelGroupsByChannelIDsTx(nil, []int{channel.Id})
 	err = channel.DeleteAbilities()
 	return err
 }
@@ -897,6 +1172,9 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 				if err != nil {
 					common.SysLog(common.LogText("failed to update abilities: channel_id=%d, tag=%s, error=%v", channel.Id, channel.GetTag(), err))
 				}
+				if cgErr := SyncChannelGroupsForChannelTx(nil, channel.Id, channel.Group); cgErr != nil {
+					common.SysLog(common.LogText("failed to sync channel groups: channel_id=%d, error=%v", channel.Id, cgErr))
+				}
 			}
 		}
 	} else {
@@ -925,11 +1203,17 @@ func updateChannelUsedQuota(id int, quota int) {
 
 func DeleteChannelByStatus(status int64) (int64, error) {
 	result := DB.Where("status = ?", status).Delete(&Channel{})
+	if result.Error == nil && result.RowsAffected > 0 && DB.Migrator().HasTable(&ChannelGroup{}) {
+		_ = DB.Where("channel_id NOT IN (?)", DB.Table("channels").Select("id")).Delete(&ChannelGroup{}).Error
+	}
 	return result.RowsAffected, result.Error
 }
 
 func DeleteDisabledChannel() (int64, error) {
 	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
+	if result.Error == nil && result.RowsAffected > 0 && DB.Migrator().HasTable(&ChannelGroup{}) {
+		_ = DB.Where("channel_id NOT IN (?)", DB.Table("channels").Select("id")).Delete(&ChannelGroup{}).Error
+	}
 	return result.RowsAffected, result.Error
 }
 
@@ -1038,6 +1322,192 @@ func (channel *Channel) ValidateSettings() error {
 	return nil
 }
 
+// ParseSetting parses channel.Setting without mutating or saving the channel.
+// Security/policy paths MUST use ParseSetting instead of GetSetting so a
+// corrupted setting JSON fails closed rather than silently resetting to empty.
+func (channel *Channel) ParseSetting() (dto.ChannelSettings, error) {
+	setting := dto.ChannelSettings{}
+	if channel == nil {
+		return setting, errors.New("channel is nil")
+	}
+	if channel.Setting != nil && *channel.Setting != "" {
+		if err := common.Unmarshal([]byte(*channel.Setting), &setting); err != nil {
+			return dto.ChannelSettings{}, fmt.Errorf("channel %d setting unmarshal failed: %w", channel.Id, err)
+		}
+	}
+	return setting, nil
+}
+
+// EffectiveDataMaskingPolicy parses the channel's masking policy without side
+// effects. Any parse error or unknown enum resolves to corrupted (fail-closed).
+func (channel *Channel) EffectiveDataMaskingPolicy() (string, error) {
+	setting, err := channel.ParseSetting()
+	if err != nil {
+		return dto.ChannelDataMaskingPolicyCorrupted, err
+	}
+	policy := setting.EffectiveDataMaskingPolicy()
+	if policy == dto.ChannelDataMaskingPolicyCorrupted {
+		return policy, fmt.Errorf("channel %d has unknown data_masking_policy %q", channel.Id, setting.DataMaskingPolicy)
+	}
+	return policy, nil
+}
+
+// GetChannelAuthoritativeDataMaskingPolicy queries the primary DB directly for
+// the channel's current masking policy so protection-relaxing decisions never
+// trust stale in-memory channel caches.
+func GetChannelAuthoritativeDataMaskingPolicy(channelID int) (string, error) {
+	if DB == nil || channelID <= 0 {
+		return dto.ChannelDataMaskingPolicyCorrupted, errors.New("invalid channel id or db unavailable")
+	}
+	var ch Channel
+	if err := DB.Select("id", "status", "setting").Where("id = ?", channelID).First(&ch).Error; err != nil {
+		return dto.ChannelDataMaskingPolicyCorrupted, err
+	}
+	return ch.EffectiveDataMaskingPolicy()
+}
+
+// VerifyAllChannelsTrustedPlaintextDB proves from the primary DB that every
+// candidate channel ID exists, is enabled, parses cleanly, and carries explicit
+// root-authorized data_masking_policy == "trusted_plaintext".
+func VerifyAllChannelsTrustedPlaintextDB(channelIDs []int) (bool, error) {
+	if DB == nil {
+		return false, errors.New("primary db unavailable")
+	}
+	if len(channelIDs) == 0 {
+		return false, nil
+	}
+	unique := make([]int, 0, len(channelIDs))
+	seen := make(map[int]struct{}, len(channelIDs))
+	for _, id := range channelIDs {
+		if id <= 0 {
+			return false, fmt.Errorf("invalid candidate channel id %d", id)
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+	var channels []Channel
+	if err := DB.Select("id", "status", "type", "setting", "settings").
+		Where("id IN ?", unique).
+		Find(&channels).Error; err != nil {
+		return false, err
+	}
+	if len(channels) != len(unique) {
+		return false, fmt.Errorf("expected %d candidate channels from primary db, found %d", len(unique), len(channels))
+	}
+	allTrusted := true
+	for i := range channels {
+		policy, err := channels[i].EffectiveDataMaskingPolicy()
+		if err != nil {
+			return false, err
+		}
+		if _, otherErr := channels[i].ParseOtherSettings(); otherErr != nil {
+			return false, otherErr
+		}
+		if policy == dto.ChannelDataMaskingPolicyCorrupted {
+			return false, fmt.Errorf("channel %d has corrupted data_masking_policy", channels[i].Id)
+		}
+		if channels[i].Status != common.ChannelStatusEnabled || policy != dto.ChannelDataMaskingPolicyTrustedPlaintext {
+			allTrusted = false
+		}
+	}
+	return allTrusted, nil
+}
+
+// BatchUpdateChannelDataMaskingPolicy atomically updates data_masking_policy
+// (and synced data_masking_enabled) for the given channel IDs, writing a
+// durable plaintext-free SecurityAuditOutbox record per changed channel in the
+// same primary-DB transaction.
+func BatchUpdateChannelDataMaskingPolicy(ids []int, policy string, auditCtx SecurityAuditContext) (int, []Channel, error) {
+	if !dto.IsValidChannelDataMaskingPolicy(policy) {
+		return 0, nil, common.NewMessage("Invalid parameters")
+	}
+	if len(ids) == 0 {
+		return 0, nil, common.NewMessage("Channel IDs cannot be empty")
+	}
+	uniqueIDs := make([]int, 0, len(ids))
+	seen := make(map[int]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			return 0, nil, common.NewMessage("Invalid parameters")
+		}
+		if _, exists := seen[id]; !exists {
+			seen[id] = struct{}{}
+			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+
+	var matched int
+	var changed []Channel
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var channels []Channel
+		if err := lockForUpdate(tx).Select("id", "name", "setting").
+			Where("id IN ?", uniqueIDs).
+			Order("id ASC").
+			Find(&channels).Error; err != nil {
+			return err
+		}
+		matched = len(channels)
+		if len(channels) != len(uniqueIDs) {
+			return errors.New("one or more channels not found")
+		}
+		for _, ch := range channels {
+			setting, parseErr := ch.ParseSetting()
+			beforePolicy := dto.ChannelDataMaskingPolicyCorrupted
+			if parseErr == nil {
+				beforePolicy = setting.EffectiveDataMaskingPolicy()
+			}
+			if parseErr == nil && beforePolicy == policy {
+				continue
+			}
+			setting.DataMaskingPolicy = policy
+			setting.DataMaskingEnabled = policy == dto.ChannelDataMaskingPolicyRequired
+			raw, marshalErr := common.Marshal(setting)
+			if marshalErr != nil {
+				return marshalErr
+			}
+			settingStr := string(raw)
+			if err := tx.Model(&Channel{}).Where("id = ?", ch.Id).Update("setting", settingStr).Error; err != nil {
+				return err
+			}
+			payloadBytes, _ := common.Marshal(map[string]any{
+				"channel_id": ch.Id,
+				"from_mode":  beforePolicy,
+				"to_mode":    policy,
+			})
+			if err := RecordSecurityAuditSync(tx, SecurityAuditEntry{
+				Category:    AuditCategorySecurity,
+				Action:      "channel.data_masking_policy_update",
+				EntityType:  "channel",
+				EntityId:    ch.Id,
+				ActorUserId: auditCtx.ActorUserId,
+				ActorRole:   auditCtx.ActorRole,
+				FromMode:    beforePolicy,
+				ToMode:      policy,
+				AuthMethod:  auditCtx.AuthMethod,
+				Ip:          auditCtx.Ip,
+				UserAgent:   auditCtx.UserAgent,
+				Method:      auditCtx.Method,
+				Route:       auditCtx.Route,
+				RequestId:   auditCtx.RequestId,
+				Payload:     string(payloadBytes),
+			}); err != nil {
+				return err
+			}
+			changed = append(changed, ch)
+		}
+		return nil
+	})
+	if err != nil {
+		return matched, nil, err
+	}
+	if len(changed) > 0 {
+		BumpChannelMaskingPolicyVersion()
+	}
+	return matched, changed, nil
+}
+
 func (channel *Channel) GetSetting() dto.ChannelSettings {
 	setting := dto.ChannelSettings{}
 	if channel.Setting != nil && *channel.Setting != "" {
@@ -1058,6 +1528,25 @@ func (channel *Channel) SetSetting(setting dto.ChannelSettings) {
 		return
 	}
 	channel.Setting = common.GetPointer[string](string(settingBytes))
+}
+
+// ParseOtherSettings parses channel.OtherSettings without mutating or saving
+// the channel. Routing/policy paths MUST use ParseOtherSettings instead of
+// GetOtherSettings so corrupted JSON fails closed without writing to DB.
+func (channel *Channel) ParseOtherSettings() (dto.ChannelOtherSettings, error) {
+	setting := dto.ChannelOtherSettings{}
+	if channel == nil {
+		return setting, errors.New("channel is nil")
+	}
+	if channel.OtherSettings != "" {
+		if err := common.UnmarshalJsonStr(channel.OtherSettings, &setting); err != nil {
+			return dto.ChannelOtherSettings{}, fmt.Errorf("channel %d other_settings unmarshal failed: %w", channel.Id, err)
+		}
+	}
+	if preset := common.GetAdvancedCustomPreset(channel.Type); preset != nil {
+		setting.AdvancedCustom = preset
+	}
+	return setting, nil
 }
 
 func (channel *Channel) GetOtherSettings() dto.ChannelOtherSettings {

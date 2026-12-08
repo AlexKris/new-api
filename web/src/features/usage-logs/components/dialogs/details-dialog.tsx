@@ -45,25 +45,35 @@ import {
   Monitor,
   Cloud,
   Globe,
+  Eye,
   ShieldCheck,
   UserCog,
   Info,
   LogIn,
 } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DynamicPricingBreakdown } from '@/features/pricing/components/dynamic-pricing-breakdown'
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import { BILLING_PRICING_VARS } from '@/features/pricing/lib/billing-expr'
 import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { PolicyDecisionRecord } from '@/features/system-settings/request-policies/decision-record'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import { toIntlLocale } from '@/i18n/languages'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatLogQuota, formatTokens, formatUseTime } from '@/lib/format'
+import {
+  formatLogQuota,
+  formatNumber,
+  formatTokens,
+  formatUseTime,
+} from '@/lib/format'
 import { translateServerText } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
@@ -85,6 +95,7 @@ import {
   renderLogContent,
 } from '../../lib/format'
 import { buildQuotaAuditOperation } from '../../lib/quota-audit-operation'
+import { resolveRequestClient } from '../../lib/request-client'
 import {
   getLogTypeConfig,
   isPerCallBilling,
@@ -93,7 +104,9 @@ import {
 import { USAGE_BILLING_PATH, type LogOtherData } from '../../types'
 import { ResponseModelDetails } from '../model-badge'
 import { PluginAuthorLink } from '../plugin-author-link'
+import { DataMaskingDetails, DataMaskingTabView } from './data-masking-details'
 import { DetailRow, DetailSection } from './log-detail-layout'
+import { RetainedPayloadView } from './retained-payload-view'
 
 // Maps a channel-update changed-field token (as recorded by the backend audit)
 // to its i18n label key for display in the audit details.
@@ -390,12 +403,42 @@ function BillingBreakdown(props: {
   )
 }
 
+function formatAuditDelta(upstreamTokens: number, localTokens: number): string {
+  if (upstreamTokens <= 0 || localTokens <= 0) return '-'
+  const delta = upstreamTokens - localTokens
+  const deltaSign = delta > 0 ? '+' : ''
+  const percent = (delta / upstreamTokens) * 100
+  const percentSign = percent > 0 ? '+' : ''
+  return `${deltaSign}${delta.toLocaleString()} (${percentSign}${percent.toFixed(1)}%)`
+}
+
 function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
   const { t } = useTranslation()
   const { log, other } = props
 
   const promptTokens = log.prompt_tokens || 0
   const completionTokens = log.completion_tokens || 0
+  const usageAudit = other.usage_audit
+  const upstreamPromptTokens = usageAudit?.upstream_prompt_tokens ?? 0
+  const upstreamCompletionTokens = usageAudit?.upstream_completion_tokens ?? 0
+  const upstreamReasoningTokens = usageAudit?.upstream_reasoning_tokens ?? 0
+  const localPromptTokens =
+    usageAudit?.local_prompt_tokens ?? other.estimated_prompt_tokens ?? 0
+  const localCompletionTokens =
+    usageAudit?.local_completion_tokens ??
+    other.estimated_completion_tokens ??
+    0
+  const hasUpstreamAudit =
+    usageAudit?.upstream_prompt_tokens != null ||
+    usageAudit?.upstream_completion_tokens != null ||
+    usageAudit?.upstream_reasoning_tokens != null
+  const hasLocalAudit =
+    usageAudit?.local_prompt_tokens != null ||
+    usageAudit?.local_completion_tokens != null ||
+    other.estimated_prompt_tokens != null ||
+    other.estimated_completion_tokens != null
+  const hasUsageAudit = hasUpstreamAudit || hasLocalAudit
+  const isPartialLocalCoverage = usageAudit?.local_coverage === 'partial'
   const cacheRead = other.cache_tokens || 0
   const cacheWrite = other.cache_creation_tokens || 0
   const cacheWrite5m = other.cache_creation_tokens_5m || 0
@@ -404,17 +447,88 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
   // cache_creation_tokens counts OpenAI 30-minute and 12-hour writes together.
   const cacheWrite30m =
     cacheWrite12h > 0 ? Math.max(cacheWrite - cacheWrite12h, 0) : 0
-  const hasTokens = promptTokens > 0 || completionTokens > 0
+  const hasTokens =
+    promptTokens > 0 ||
+    completionTokens > 0 ||
+    localPromptTokens > 0 ||
+    localCompletionTokens > 0
 
   if (!hasTokens) return null
 
-  const rows: Array<{ label: string; value: string }> = []
+  const rows: Array<{ label: string; value: string; muted?: boolean }> = []
+  const localCoverageNote = t('Local coverage incomplete')
+  const inputDelta = formatAuditDelta(upstreamPromptTokens, localPromptTokens)
+  const outputDelta = formatAuditDelta(
+    upstreamCompletionTokens,
+    localCompletionTokens
+  )
 
-  rows.push({ label: t('Input Tokens'), value: promptTokens.toLocaleString() })
-  rows.push({
-    label: t('Output Tokens'),
-    value: completionTokens.toLocaleString(),
-  })
+  if (!hasUsageAudit) {
+    rows.push({
+      label: t('Input Tokens'),
+      value: promptTokens.toLocaleString(),
+    })
+    rows.push({
+      label: t('Output Tokens'),
+      value: completionTokens.toLocaleString(),
+    })
+  } else {
+    if (hasUpstreamAudit) {
+      rows.push({
+        label: t('Upstream Input Tokens'),
+        value:
+          upstreamPromptTokens > 0
+            ? upstreamPromptTokens.toLocaleString()
+            : '-',
+      })
+      rows.push({
+        label: t('Upstream Output Tokens'),
+        value:
+          upstreamCompletionTokens > 0
+            ? upstreamCompletionTokens.toLocaleString()
+            : '-',
+      })
+      if (upstreamReasoningTokens > 0) {
+        rows.push({
+          label: t('Upstream Reasoning Output'),
+          value: upstreamReasoningTokens.toLocaleString(),
+        })
+      }
+    }
+    if (hasLocalAudit) {
+      rows.push({
+        label: t('Local Calculated Input'),
+        value: localPromptTokens > 0 ? localPromptTokens.toLocaleString() : '-',
+      })
+      if (hasUpstreamAudit) {
+        rows.push({
+          label: t('Input Difference'),
+          value:
+            isPartialLocalCoverage && inputDelta !== '-'
+              ? `${inputDelta} - ${localCoverageNote}`
+              : inputDelta,
+          muted: isPartialLocalCoverage,
+        })
+      }
+      rows.push({
+        label: t('Local Calculated Output'),
+        value:
+          localCompletionTokens > 0
+            ? localCompletionTokens.toLocaleString()
+            : '-',
+      })
+      if (hasUpstreamAudit) {
+        rows.push({
+          label: t('Output Difference'),
+          value:
+            isPartialLocalCoverage && outputDelta !== '-'
+              ? `${outputDelta} - ${localCoverageNote}`
+              : outputDelta,
+          muted: isPartialLocalCoverage,
+        })
+      }
+    }
+  }
 
   if (cacheRead > 0) {
     rows.push({
@@ -480,7 +594,13 @@ function TokenBreakdown(props: { log: UsageLog; other: LogOtherData }) {
   return (
     <DetailSection label={t('Token Breakdown')}>
       {rows.map((row) => (
-        <DetailRow key={row.label} label={row.label} value={row.value} mono />
+        <DetailRow
+          key={row.label}
+          label={row.label}
+          value={row.value}
+          mono
+          muted={row.muted}
+        />
       ))}
       {other.billing_tokens && (
         <div
@@ -515,13 +635,54 @@ interface DetailsDialogProps {
   isRoot: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
+  defaultTab?: 'overview' | 'conversation' | 'data-masking'
+  sensitiveVisible?: boolean
+  onSensitiveVisibleChange?: (next: boolean) => void
 }
 
 export function DetailsDialog(props: DetailsDialogProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const { copiedText, copyToClipboard } = useCopyToClipboard({ notify: false })
   const other = parseLogOther(props.log.other)
+  const hasDataMaskingReport = Boolean(
+    props.isAdmin && other?.admin_info?.data_masking
+  )
+  const resolveInitialTab = ():
+    | 'overview'
+    | 'conversation'
+    | 'data-masking' => {
+    if (props.defaultTab === 'data-masking' && hasDataMaskingReport) {
+      return 'data-masking'
+    }
+    if (props.defaultTab === 'conversation') {
+      return 'conversation'
+    }
+    return 'overview'
+  }
+  const [activeTab, setActiveTab] = useState<
+    'overview' | 'conversation' | 'data-masking'
+  >(resolveInitialTab)
+  const requestClient = resolveRequestClient(other)
   const typeConfig = getLogTypeConfig(props.log.type)
+
+  useEffect(() => {
+    if (props.defaultTab === 'data-masking' && hasDataMaskingReport) {
+      setActiveTab('data-masking')
+      return
+    }
+    if (props.defaultTab === 'conversation') {
+      setActiveTab('conversation')
+      return
+    }
+    setActiveTab('overview')
+  }, [
+    hasDataMaskingReport,
+    props.defaultTab,
+    props.log.id,
+    props.log.request_id,
+    props.open,
+  ])
 
   const isViolation = isViolationFeeLog(other)
   const isRefund = props.log.type === 6
@@ -660,6 +821,18 @@ export function DetailsDialog(props: DetailsDialogProps) {
     props.log.type !== 6 &&
     (other?.request_path || conversionChain.length > 0)
 
+  const showRequestClient = !isLogin && Boolean(other?.user_agent)
+  const payloadRetentionDisabled =
+    other?.admin_info?.payload_retention === 'disabled_by_token'
+  const requestId = props.log.request_id ?? ''
+  const showRetainedPayload =
+    props.open && props.isAdmin && isDisplayableType(props.log.type)
+  const dataMaskingReport = props.isAdmin ? adminInfo?.data_masking : undefined
+  const showDataMaskingTab = props.open && Boolean(dataMaskingReport)
+  const dataMaskingHitTotal = Object.values(
+    dataMaskingReport?.hits ?? {}
+  ).reduce((sum, count) => sum + (count > 0 ? count : 0), 0)
+
   const useChannel = other?.admin_info?.use_channel
   const channelChain =
     useChannel && useChannel.length > 0 ? useChannel.join(' → ') : undefined
@@ -686,7 +859,9 @@ export function DetailsDialog(props: DetailsDialogProps) {
       contentClassName={cn(
         'min-w-0 overflow-hidden',
         'max-sm:max-h-(--dialog-available-height) max-sm:w-[calc(100vw-1.5rem)] max-sm:max-w-[calc(100vw-1.5rem)] max-sm:p-4',
-        isTieredBilling ? 'sm:max-w-4xl lg:max-w-5xl' : 'sm:max-w-lg'
+        isTieredBilling || showRetainedPayload || showDataMaskingTab
+          ? 'sm:max-w-4xl lg:max-w-5xl'
+          : 'sm:max-w-lg'
       )}
       headerClassName='max-sm:gap-1'
       titleClassName='flex items-center gap-2 text-base'
@@ -694,721 +869,846 @@ export function DetailsDialog(props: DetailsDialogProps) {
       contentHeight='min(72dvh, 720px)'
       bodyClassName='pr-2 sm:pr-4'
     >
-      <div className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 sm:space-y-3'>
-        {/* Overview section - key identifiers */}
-        <div className='min-w-0 space-y-1'>
-          {props.log.request_id && (
-            <DetailRow
-              label={t('Request ID')}
-              value={props.log.request_id}
-              mono
-            />
+      <Tabs
+        value={activeTab}
+        onValueChange={(value) => {
+          if (value === 'conversation' || value === 'data-masking') {
+            setActiveTab(value)
+          } else {
+            setActiveTab('overview')
+          }
+        }}
+        className='w-full min-w-0 gap-3'
+      >
+        <TabsList variant='line' className='w-full justify-start border-b'>
+          <TabsTrigger value='overview' className='flex-none px-3'>
+            {t('Overview')}
+          </TabsTrigger>
+          {showRetainedPayload && (
+            <TabsTrigger value='conversation' className='flex-none px-3'>
+              {t('Conversation Content')}
+            </TabsTrigger>
           )}
-          {props.log.upstream_request_id && (
-            <DetailRow
-              label={t('Upstream Request ID')}
-              value={props.log.upstream_request_id}
-              mono
-            />
-          )}
-
-          {props.isAdmin && props.log.channel > 0 && (
-            <DetailRow
-              label={t('Channel')}
-              value={
-                <span>
-                  {props.log.channel}
-                  {props.log.channel_name && (
-                    <span className='text-muted-foreground'>
-                      {' '}
-                      ({props.log.channel_name})
-                    </span>
-                  )}
-                </span>
-              }
-              mono
-            />
-          )}
-
-          {channelChain && props.isAdmin && (
-            <DetailRow label={t('Retry Chain')} value={channelChain} mono />
-          )}
-
-          {props.log.token_name && (
-            <DetailRow
-              label={t('Token')}
-              value={logTokenName(props.log, t)}
-              mono
-            />
-          )}
-
-          {(props.log.group || other?.group) && (
-            <DetailRow
-              label={t('Group')}
-              value={props.log.group || other?.group || ''}
-              mono
-            />
-          )}
-
-          {showAdminIp && (
-            <DetailRow
-              label={t('IP Address')}
-              value={
-                <span className='flex items-center gap-1'>
-                  <Globe className='size-3 text-amber-500' aria-hidden='true' />
-                  {props.log.ip}
-                </span>
-              }
-              mono
-            />
-          )}
-
-          {showTiming && props.log.use_time > 0 && (
-            <DetailRow
-              label={t('Response Time')}
-              value={
-                <span
-                  className={cn(
-                    'font-medium',
-                    timingTextColorClass(
-                      getResponseTimeColor(
-                        props.log.use_time,
-                        props.log.completion_tokens
-                      )
-                    )
-                  )}
+          {showDataMaskingTab && (
+            <TabsTrigger
+              value='data-masking'
+              className='flex-none gap-1.5 px-3'
+            >
+              {t('Data Masking Details')}
+              {dataMaskingHitTotal > 0 && (
+                <Badge
+                  variant='secondary'
+                  className='h-4 px-1.5 font-mono text-[10px] font-normal tabular-nums'
                 >
-                  {formatUseTime(props.log.use_time)}
-                  {props.log.is_stream &&
-                    other?.frt != null &&
-                    other.frt > 0 && (
-                      <span
-                        className={cn(
-                          'font-normal',
-                          timingTextColorClass(
-                            getFirstResponseTimeColor(other.frt / 1000)
-                          )
-                        )}
-                      >
-                        {' '}
-                        (FRT: {formatUseTime(other.frt / 1000)})
-                      </span>
-                    )}
-                </span>
-              }
-            />
+                  {formatNumber(dataMaskingHitTotal, locale)}
+                </Badge>
+              )}
+            </TabsTrigger>
           )}
-        </div>
+        </TabsList>
+        <TabsContent value='overview'>
+          <div className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 sm:space-y-3'>
+            {/* Overview section - key identifiers */}
+            <div className='min-w-0 space-y-1'>
+              {props.log.request_id && (
+                <DetailRow
+                  label={t('Request ID')}
+                  value={props.log.request_id}
+                  mono
+                />
+              )}
+              {props.log.upstream_request_id && (
+                <DetailRow
+                  label={t('Upstream Request ID')}
+                  value={props.log.upstream_request_id}
+                  mono
+                />
+              )}
 
-        {/* Request conversion (admin only, not for refund) */}
-        {showConversion && (
-          <DetailSection label={t('Request Conversion')}>
-            <div className='relative min-w-0'>
-              <Button
-                variant='ghost'
-                size='sm'
-                className='absolute top-0 right-0 h-5 w-5 p-0'
-                onClick={() => copyToClipboard(conversionLabel)}
-                title={t('Copy to clipboard')}
-                aria-label={t('Copy to clipboard')}
-              >
-                {copiedText === conversionLabel ? (
-                  <Check className='size-3 text-green-600' />
-                ) : (
-                  <Copy className='size-3' />
-                )}
-              </Button>
-              <div className='min-w-0 space-y-1 pr-6'>
-                {other?.request_path && (
+              {props.isAdmin && props.log.channel > 0 && (
+                <DetailRow
+                  label={t('Channel')}
+                  value={
+                    <span>
+                      {props.log.channel}
+                      {props.log.channel_name && (
+                        <span className='text-muted-foreground'>
+                          {' '}
+                          ({props.log.channel_name})
+                        </span>
+                      )}
+                    </span>
+                  }
+                  mono
+                />
+              )}
+
+              {channelChain && props.isAdmin && (
+                <DetailRow label={t('Retry Chain')} value={channelChain} mono />
+              )}
+
+              {props.log.token_name && (
+                <DetailRow
+                  label={t('Token')}
+                  value={logTokenName(props.log, t)}
+                  mono
+                />
+              )}
+
+              {(props.log.group || other?.group) && (
+                <DetailRow
+                  label={t('Group')}
+                  value={props.log.group || other?.group || ''}
+                  mono
+                />
+              )}
+
+              {showAdminIp && (
+                <DetailRow
+                  label={t('IP Address')}
+                  value={
+                    <span className='flex items-center gap-1'>
+                      <Globe
+                        className='size-3 text-amber-500'
+                        aria-hidden='true'
+                      />
+                      {props.log.ip}
+                    </span>
+                  }
+                  mono
+                />
+              )}
+
+              {showRequestClient && (
+                <>
                   <DetailRow
-                    label={t('Path')}
-                    value={other.request_path}
+                    label={t('Client')}
+                    value={
+                      <span className='flex items-center gap-1'>
+                        <Monitor
+                          className='size-3 text-blue-500'
+                          aria-hidden='true'
+                        />
+                        {requestClient.name === 'Unknown'
+                          ? t('Unknown')
+                          : requestClient.name || t('Unknown')}
+                      </span>
+                    }
+                  />
+                  <DetailRow
+                    label={t('Client Version')}
+                    value={requestClient.version || t('Not reported')}
+                    mono
+                  />
+                  <DetailRow
+                    label={t('User Agent')}
+                    value={other?.user_agent || ''}
+                    mono
+                  />
+                </>
+              )}
+
+              {showTiming && props.log.use_time > 0 && (
+                <DetailRow
+                  label={t('Response Time')}
+                  value={
+                    <span
+                      className={cn(
+                        'font-medium',
+                        timingTextColorClass(
+                          getResponseTimeColor(
+                            props.log.use_time,
+                            props.log.completion_tokens
+                          )
+                        )
+                      )}
+                    >
+                      {formatUseTime(props.log.use_time)}
+                      {props.log.is_stream &&
+                        other?.frt != null &&
+                        other.frt > 0 && (
+                          <span
+                            className={cn(
+                              'font-normal',
+                              timingTextColorClass(
+                                getFirstResponseTimeColor(other.frt / 1000)
+                              )
+                            )}
+                          >
+                            {' '}
+                            (FRT: {formatUseTime(other.frt / 1000)})
+                          </span>
+                        )}
+                    </span>
+                  }
+                />
+              )}
+            </div>
+
+            {/* Request conversion (admin only, not for refund) */}
+            {showConversion && (
+              <DetailSection label={t('Request Conversion')}>
+                <div className='relative min-w-0'>
+                  <Button
+                    variant='ghost'
+                    size='sm'
+                    className='absolute top-0 right-0 h-5 w-5 p-0'
+                    onClick={() => copyToClipboard(conversionLabel)}
+                    title={t('Copy to clipboard')}
+                    aria-label={t('Copy to clipboard')}
+                  >
+                    {copiedText === conversionLabel ? (
+                      <Check className='size-3 text-green-600' />
+                    ) : (
+                      <Copy className='size-3' />
+                    )}
+                  </Button>
+                  <div className='min-w-0 space-y-1 pr-6'>
+                    {other?.request_path && (
+                      <DetailRow
+                        label={t('Path')}
+                        value={other.request_path}
+                        mono
+                      />
+                    )}
+                    <div className='flex min-w-0 items-center gap-1.5 text-xs'>
+                      <Route
+                        className='text-muted-foreground size-3'
+                        aria-hidden='true'
+                      />
+                      <span className='min-w-0 break-all sm:wrap-break-word'>
+                        {conversionLabel}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </DetailSection>
+            )}
+
+            {dataMaskingReport && (
+              <DataMaskingDetails
+                report={dataMaskingReport}
+                onViewDetails={() => setActiveTab('data-masking')}
+              />
+            )}
+
+            {/* Quota saturation marker (admin only) */}
+            {props.isAdmin && adminInfo?.request_policy?.length ? (
+              <DetailSection
+                label={t('Request policy decisions')}
+                icon={<Route className='size-4' />}
+              >
+                <PolicyDecisionRecord events={adminInfo.request_policy} />
+              </DetailSection>
+            ) : null}
+            {props.isAdmin && other?.admin_info?.quota_saturation && (
+              <DetailSection
+                icon={<AlertTriangle className='size-3.5' aria-hidden='true' />}
+                label={t('Quota clamped')}
+                variant='danger'
+              >
+                <p className='mb-1 text-xs wrap-break-word'>
+                  {t('Quota saturation protection triggered')}
+                </p>
+                <DetailRow
+                  label={t('Kind')}
+                  value={quotaSaturationKindLabel(
+                    other.admin_info.quota_saturation.kind,
+                    t
+                  )}
+                />
+                <DetailRow
+                  label={t('Original value')}
+                  value={String(other.admin_info.quota_saturation.original)}
+                  mono
+                />
+                <DetailRow
+                  label={t('Clamped to')}
+                  value={String(other.admin_info.quota_saturation.clamped)}
+                  mono
+                />
+                <DetailRow
+                  label={t('Operation')}
+                  value={other.admin_info.quota_saturation.op}
+                  mono
+                />
+              </DetailSection>
+            )}
+
+            {/* Reject reason (admin only) */}
+            {props.isAdmin && adminInfo?.reject_reason && (
+              <DetailSection
+                icon={<AlertTriangle className='size-3.5' aria-hidden='true' />}
+                label={t('Reject Reason')}
+                variant='danger'
+              >
+                <p className='text-xs wrap-break-word'>
+                  {adminInfo.reject_reason}
+                </p>
+              </DetailSection>
+            )}
+
+            {/* Violation fee info */}
+            {isViolation && other && (
+              <DetailSection
+                icon={<AlertTriangle className='size-3.5' aria-hidden='true' />}
+                label={t('Violation Fee')}
+                variant='danger'
+              >
+                {other.violation_fee_code && (
+                  <DetailRow
+                    label={t('Violation Code')}
+                    value={other.violation_fee_code}
                     mono
                   />
                 )}
-                <div className='flex min-w-0 items-center gap-1.5 text-xs'>
-                  <Route
-                    className='text-muted-foreground size-3'
-                    aria-hidden='true'
+                {other.violation_fee_marker && (
+                  <DetailRow
+                    label={t('Violation Marker')}
+                    value={other.violation_fee_marker}
                   />
-                  <span className='min-w-0 break-all sm:wrap-break-word'>
-                    {conversionLabel}
-                  </span>
-                </div>
-              </div>
-            </div>
-          </DetailSection>
-        )}
-
-        {/* Quota saturation marker (admin only) */}
-        {props.isAdmin && adminInfo?.request_policy?.length ? (
-          <DetailSection
-            label={t('Request policy decisions')}
-            icon={<Route className='size-4' />}
-          >
-            <PolicyDecisionRecord events={adminInfo.request_policy} />
-          </DetailSection>
-        ) : null}
-        {props.isAdmin && other?.admin_info?.quota_saturation && (
-          <DetailSection
-            icon={<AlertTriangle className='size-3.5' aria-hidden='true' />}
-            label={t('Quota clamped')}
-            variant='danger'
-          >
-            <p className='mb-1 text-xs wrap-break-word'>
-              {t('Quota saturation protection triggered')}
-            </p>
-            <DetailRow
-              label={t('Kind')}
-              value={quotaSaturationKindLabel(
-                other.admin_info.quota_saturation.kind,
-                t
-              )}
-            />
-            <DetailRow
-              label={t('Original value')}
-              value={String(other.admin_info.quota_saturation.original)}
-              mono
-            />
-            <DetailRow
-              label={t('Clamped to')}
-              value={String(other.admin_info.quota_saturation.clamped)}
-              mono
-            />
-            <DetailRow
-              label={t('Operation')}
-              value={other.admin_info.quota_saturation.op}
-              mono
-            />
-          </DetailSection>
-        )}
-
-        {/* Reject reason (admin only) */}
-        {props.isAdmin && adminInfo?.reject_reason && (
-          <DetailSection
-            icon={<AlertTriangle className='size-3.5' aria-hidden='true' />}
-            label={t('Reject Reason')}
-            variant='danger'
-          >
-            <p className='text-xs wrap-break-word'>{adminInfo.reject_reason}</p>
-          </DetailSection>
-        )}
-
-        {/* Violation fee info */}
-        {isViolation && other && (
-          <DetailSection
-            icon={<AlertTriangle className='size-3.5' aria-hidden='true' />}
-            label={t('Violation Fee')}
-            variant='danger'
-          >
-            {other.violation_fee_code && (
-              <DetailRow
-                label={t('Violation Code')}
-                value={other.violation_fee_code}
-                mono
-              />
+                )}
+                <DetailRow
+                  label={t('Fee Amount')}
+                  value={formatLogQuota(other.fee_quota ?? props.log.quota)}
+                  mono
+                />
+              </DetailSection>
             )}
-            {other.violation_fee_marker && (
-              <DetailRow
-                label={t('Violation Marker')}
-                value={other.violation_fee_marker}
-              />
-            )}
-            <DetailRow
-              label={t('Fee Amount')}
-              value={formatLogQuota(other.fee_quota ?? props.log.quota)}
-              mono
-            />
-          </DetailSection>
-        )}
 
-        {/* Refund details (type=6) */}
-        {isRefund && other && (other.task_id || other.reason) && (
-          <DetailSection label={t('Refund Details')}>
-            {other.task_id && (
-              <DetailRow label={t('Task ID')} value={other.task_id} mono />
-            )}
-            {other.reason && (
-              <DetailRow
-                label={t('Reason')}
-                value={translateServerText(t, other.reason)}
-              />
-            )}
-          </DetailSection>
-        )}
-
-        {props.isAdmin && adminInfo?.task_plugin ? (
-          <DetailSection label={t('Task Plugin')}>
-            <DetailRow
-              label={t('Plugin key')}
-              value={adminInfo.task_plugin.key}
-              mono
-            />
-            <DetailRow label={t('Name')} value={adminInfo.task_plugin.name} />
-            {adminInfo.task_plugin.version ? (
-              <DetailRow
-                label={t('Version')}
-                value={adminInfo.task_plugin.version}
-                mono
-              />
-            ) : null}
-            {adminInfo.task_plugin.author ? (
-              <DetailRow
-                label={t('Plugin author')}
-                value={
-                  <PluginAuthorLink
-                    author={adminInfo.task_plugin.author}
-                    showUrl
+            {/* Refund details (type=6) */}
+            {isRefund && other && (other.task_id || other.reason) && (
+              <DetailSection label={t('Refund Details')}>
+                {other.task_id && (
+                  <DetailRow label={t('Task ID')} value={other.task_id} mono />
+                )}
+                {other.reason && (
+                  <DetailRow
+                    label={t('Reason')}
+                    value={translateServerText(t, other.reason)}
                   />
-                }
-              />
-            ) : null}
-          </DetailSection>
-        ) : null}
+                )}
+              </DetailSection>
+            )}
 
-        {props.isRoot && other?.root_info ? (
-          <DetailSection label={t('Root Diagnostics')}>
-            {other.root_info.task_plugin ? (
-              <>
+            {props.isAdmin && adminInfo?.task_plugin ? (
+              <DetailSection label={t('Task Plugin')}>
                 <DetailRow
-                  label={t('API Version')}
-                  value={String(other.root_info.task_plugin.api_version)}
+                  label={t('Plugin key')}
+                  value={adminInfo.task_plugin.key}
                   mono
                 />
                 <DetailRow
-                  label={t('Plugin Generation')}
-                  value={String(other.root_info.task_plugin.generation)}
-                  mono
+                  label={t('Name')}
+                  value={adminInfo.task_plugin.name}
                 />
-              </>
+                {adminInfo.task_plugin.version ? (
+                  <DetailRow
+                    label={t('Version')}
+                    value={adminInfo.task_plugin.version}
+                    mono
+                  />
+                ) : null}
+                {adminInfo.task_plugin.author ? (
+                  <DetailRow
+                    label={t('Plugin author')}
+                    value={
+                      <PluginAuthorLink
+                        author={adminInfo.task_plugin.author}
+                        showUrl
+                      />
+                    }
+                  />
+                ) : null}
+              </DetailSection>
             ) : null}
-            {other.root_info.upstream_task_id ? (
-              <DetailRow
-                label={t('Upstream Task ID')}
-                value={other.root_info.upstream_task_id}
-                mono
-              />
+
+            {props.isRoot && other?.root_info ? (
+              <DetailSection label={t('Root Diagnostics')}>
+                {other.root_info.task_plugin ? (
+                  <>
+                    <DetailRow
+                      label={t('API Version')}
+                      value={String(other.root_info.task_plugin.api_version)}
+                      mono
+                    />
+                    <DetailRow
+                      label={t('Plugin Generation')}
+                      value={String(other.root_info.task_plugin.generation)}
+                      mono
+                    />
+                  </>
+                ) : null}
+                {other.root_info.upstream_task_id ? (
+                  <DetailRow
+                    label={t('Upstream Task ID')}
+                    value={other.root_info.upstream_task_id}
+                    mono
+                  />
+                ) : null}
+                {other.root_info.node_name ? (
+                  <DetailRow
+                    label={t('Node Name')}
+                    value={other.root_info.node_name}
+                    mono
+                  />
+                ) : null}
+              </DetailSection>
             ) : null}
-            {other.root_info.node_name ? (
-              <DetailRow
-                label={t('Node Name')}
-                value={other.root_info.node_name}
-                mono
-              />
-            ) : null}
-          </DetailSection>
-        ) : null}
 
-        {/* Top-up audit info (type=1, admin only) */}
-        {showTopupAuditSection && (
-          <DetailSection
-            icon={<ShieldCheck className='size-3.5' aria-hidden='true' />}
-            iconTone='success'
-            label={t('Top-up Audit Info')}
-          >
-            {topupAuditFields.map((field) => (
-              <DetailRow
-                key={field.label}
-                label={field.label}
-                value={field.value}
-                mono
-              />
-            ))}
-            {showLegacyTopupWarning && (
-              <div className='flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400'>
-                <Info className='mt-0.5 size-3.5 shrink-0' aria-hidden='true' />
-                <span>
-                  {t(
-                    'This historical record predates audit-info tracking and cannot be backfilled. The current instance already records server IP, callback IP, payment method, and system version for new top-ups going forward.'
-                  )}
-                </span>
-              </div>
+            {/* Top-up audit info (type=1, admin only) */}
+            {showTopupAuditSection && (
+              <DetailSection
+                icon={<ShieldCheck className='size-3.5' aria-hidden='true' />}
+                iconTone='success'
+                label={t('Top-up Audit Info')}
+              >
+                {topupAuditFields.map((field) => (
+                  <DetailRow
+                    key={field.label}
+                    label={field.label}
+                    value={field.value}
+                    mono
+                  />
+                ))}
+                {showLegacyTopupWarning && (
+                  <div className='flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400'>
+                    <Info
+                      className='mt-0.5 size-3.5 shrink-0'
+                      aria-hidden='true'
+                    />
+                    <span>
+                      {t(
+                        'This historical record predates audit-info tracking and cannot be backfilled. The current instance already records server IP, callback IP, payment method, and system version for new top-ups going forward.'
+                      )}
+                    </span>
+                  </div>
+                )}
+              </DetailSection>
             )}
-          </DetailSection>
-        )}
 
-        {quotaOperation && (
-          <DetailSection label={t('Quota adjustment details')}>
-            <AuditDetailFields fields={quotaOperation.fields} />
-          </DetailSection>
-        )}
-
-        {/* Manage operator (type=3, admin only) */}
-        {manageOperator && (
-          <DetailRow
-            label={
-              <span className='flex items-center gap-1.5'>
-                <UserCog
-                  className='text-muted-foreground size-3.5'
-                  aria-hidden='true'
-                />
-                {t('Operator Admin')}
-              </span>
-            }
-            value={manageOperator}
-            mono
-          />
-        )}
-
-        {/* Operation audit info (type=3, admin only) */}
-        {showManageAuditSection && (
-          <DetailSection
-            icon={<ShieldCheck className='size-3.5' aria-hidden='true' />}
-            iconTone='info'
-            label={t('Operation Audit Info')}
-          >
-            {operationText != null && (
-              <DetailRow label={t('Operation')} value={operationText} />
+            {quotaOperation && (
+              <DetailSection label={t('Quota adjustment details')}>
+                <AuditDetailFields fields={quotaOperation.fields} />
+              </DetailSection>
             )}
-            {authMethodLabel !== '' && (
-              <DetailRow
-                label={t('Authentication Method')}
-                value={authMethodLabel}
-              />
-            )}
-            {changedFieldsText !== '' && (
-              <DetailRow
-                label={t('Changed Fields')}
-                value={changedFieldsText}
-              />
-            )}
-            {auditRoute?.method && auditRoute?.route && (
-              <DetailRow
-                label={t('Request')}
-                value={`${auditRoute.method} ${auditRoute.route}`}
-                mono
-              />
-            )}
-            {auditRoute?.status != null && (
-              <DetailRow
-                label={t('Result')}
-                value={
-                  auditRoute.success
-                    ? `${t('Success')} (${auditRoute.status})`
-                    : `${t('Failed')} (${auditRoute.status})`
-                }
-                mono
-              />
-            )}
-          </DetailSection>
-        )}
 
-        {/* Login audit info (type=7) */}
-        {isLogin && loginAuditFields.length > 0 && (
-          <DetailSection
-            icon={<LogIn className='size-3.5' aria-hidden='true' />}
-            iconTone='info'
-            label={t('Login Info')}
-          >
-            {operationText != null && (
-              <DetailRow label={t('Operation')} value={operationText} />
-            )}
-            {loginAuditFields.map((field) => (
+            {/* Manage operator (type=3, admin only) */}
+            {manageOperator && (
               <DetailRow
-                key={field.label}
-                label={field.label}
-                value={field.value}
-                mono
-              />
-            ))}
-          </DetailSection>
-        )}
-
-        {/* Audio/WebSocket token breakdown */}
-        {hasAudioTokens && other && (
-          <DetailSection
-            icon={<Headphones className='size-3.5' aria-hidden='true' />}
-            iconTone='chart-4'
-            label={t('Audio Tokens')}
-          >
-            {other.audio_input != null && other.audio_input > 0 && (
-              <DetailRow
-                label={t('Audio Input')}
-                value={formatTokens(other.audio_input)}
-                mono
-              />
-            )}
-            {other.audio_output != null && other.audio_output > 0 && (
-              <DetailRow
-                label={t('Audio Output')}
-                value={formatTokens(other.audio_output)}
-                mono
-              />
-            )}
-            {other.text_input != null && other.text_input > 0 && (
-              <DetailRow
-                label={t('Text Input')}
-                value={formatTokens(other.text_input)}
-                mono
-              />
-            )}
-            {other.text_output != null && other.text_output > 0 && (
-              <DetailRow
-                label={t('Text Output')}
-                value={formatTokens(other.text_output)}
-                mono
-              />
-            )}
-          </DetailSection>
-        )}
-
-        {/* Reasoning effort */}
-        {other?.reasoning_effort && (
-          <DetailRow
-            label={t('Reasoning Effort')}
-            value={
-              <StatusBadge
-                label={other.reasoning_effort}
-                variant={reasoningEffortVariant}
-                size='sm'
-                copyable={false}
-              />
-            }
-          />
-        )}
-
-        {/* System prompt override */}
-        {other?.is_system_prompt_overwritten && (
-          <DetailRow
-            label={t('System Prompt')}
-            value={
-              <StatusBadge
-                label={t('Overwritten')}
-                variant='orange'
-                size='sm'
-                copyable={false}
-              />
-            }
-          />
-        )}
-
-        {other?.response_model && (
-          <DetailSection label={t('Response Model')}>
-            <ResponseModelDetails observation={other.response_model} />
-          </DetailSection>
-        )}
-        {/* Model mapping for logs without response observations */}
-        {!other?.response_model &&
-          other?.is_model_mapped &&
-          other?.upstream_model_name && (
-            <DetailSection label={t('Model Mapping')}>
-              <DetailRow
-                label={t('Request Model')}
-                value={props.log.model_name}
-                mono
-              />
-              <DetailRow
-                label={t('Actual Model')}
-                value={other.upstream_model_name}
-                mono
-              />
-            </DetailSection>
-          )}
-
-        {/* Token breakdown (for consume/error types with token data) */}
-        {isDisplayableType(props.log.type) && other && (
-          <TokenBreakdown log={props.log} other={other} />
-        )}
-
-        {/* Billing breakdown (consume type) */}
-        {isConsume && other && !isViolation && (
-          <BillingBreakdown
-            log={props.log}
-            other={other}
-            isAdmin={props.isAdmin}
-          />
-        )}
-
-        {/* Tiered pricing breakdown (when billing_mode is tiered_expr) */}
-        {isTieredBilling && other?.expr_b64 && (
-          <DetailSection label={t('Dynamic Pricing')}>
-            {other.image_count !== undefined && (
-              <DetailRow
-                label={t('Billable image count')}
-                value={other.image_count}
-              />
-            )}
-            <DynamicPricingBreakdown
-              compact
-              billingExpr={decodeBillingExprB64(other.expr_b64)}
-              matchedTierLabel={other.matched_tier}
-              matchedBillingUnit={other.billing_unit}
-              matchedFixedPrice={other.fixed_price}
-              requestRules={other.request_rules}
-              hideCacheColumns={!hasAnyCacheTokens(other)}
-              usageSchema={billingUsageSchema}
-              usageFacts={other.usage_facts}
-            />
-          </DetailSection>
-        )}
-
-        {/* Admin billing mode indicator for non-consume */}
-        {props.isAdmin &&
-          !isConsume &&
-          props.log.type !== 6 &&
-          other?.admin_info && (
-            <DetailRow
-              label={t('Billing Path')}
-              value={
-                <span className='flex items-center gap-1'>
-                  {isUsageBillingPathLocal(other.admin_info) ? (
-                    <Monitor className='size-3 text-blue-500' />
-                  ) : (
-                    <Cloud className='size-3 text-emerald-500' />
-                  )}
-                  <span className='text-xs'>
-                    {getUsageBillingPathLabel(t, other.admin_info)}
+                label={
+                  <span className='flex items-center gap-1.5'>
+                    <UserCog
+                      className='text-muted-foreground size-3.5'
+                      aria-hidden='true'
+                    />
+                    {t('Operator Admin')}
                   </span>
-                </span>
-              }
-            />
-          )}
+                }
+                value={manageOperator}
+                mono
+              />
+            )}
 
-        {/* Stream status details */}
-        {other?.stream_status && other.stream_status.status !== 'ok' && (
-          <DetailSection label={t('Stream Status')}>
-            <DetailRow
-              label={t('Status')}
-              value={
-                <StatusBadge
-                  label={other.stream_status.status || t('Error')}
-                  variant='red'
-                  size='sm'
-                  copyable={false}
-                />
-              }
-            />
-            {other.stream_status.end_reason && (
-              <DetailRow
-                label={t('End Reason')}
-                value={other.stream_status.end_reason}
-              />
+            {/* Operation audit info (type=3, admin only) */}
+            {showManageAuditSection && (
+              <DetailSection
+                icon={<ShieldCheck className='size-3.5' aria-hidden='true' />}
+                iconTone='info'
+                label={t('Operation Audit Info')}
+              >
+                {operationText != null && (
+                  <DetailRow label={t('Operation')} value={operationText} />
+                )}
+                {authMethodLabel !== '' && (
+                  <DetailRow
+                    label={t('Authentication Method')}
+                    value={authMethodLabel}
+                  />
+                )}
+                {changedFieldsText !== '' && (
+                  <DetailRow
+                    label={t('Changed Fields')}
+                    value={changedFieldsText}
+                  />
+                )}
+                {auditRoute?.method && auditRoute?.route && (
+                  <DetailRow
+                    label={t('Request')}
+                    value={`${auditRoute.method} ${auditRoute.route}`}
+                    mono
+                  />
+                )}
+                {auditRoute?.status != null && (
+                  <DetailRow
+                    label={t('Result')}
+                    value={
+                      auditRoute.success
+                        ? `${t('Success')} (${auditRoute.status})`
+                        : `${t('Failed')} (${auditRoute.status})`
+                    }
+                    mono
+                  />
+                )}
+              </DetailSection>
             )}
-            {(other.stream_status.error_count ?? 0) > 0 && (
-              <DetailRow
-                label={t('Soft Errors')}
-                value={String(other.stream_status.error_count)}
-              />
-            )}
-            {other.stream_status.end_error && (
-              <DetailRow
-                label={t('End Error')}
-                value={other.stream_status.end_error}
-              />
-            )}
-            {Array.isArray(other.stream_status.errors) &&
-              other.stream_status.errors.length > 0 && (
-                <pre className='bg-background/60 mt-1 max-h-32 overflow-y-auto rounded border p-2 font-mono text-[11px] leading-relaxed wrap-break-word whitespace-pre-wrap'>
-                  {other.stream_status.errors.join('\n')}
-                </pre>
-              )}
-          </DetailSection>
-        )}
 
-        {/* Subscription billing details */}
-        {isSubscription && other && (
-          <DetailSection label={t('Subscription Billing')}>
-            {other.subscription_plan_id && (
-              <DetailRow
-                label={t('Plan')}
-                value={`#${other.subscription_plan_id} ${other.subscription_plan_title || ''}`.trim()}
-              />
+            {/* Login audit info (type=7) */}
+            {isLogin && loginAuditFields.length > 0 && (
+              <DetailSection
+                icon={<LogIn className='size-3.5' aria-hidden='true' />}
+                iconTone='info'
+                label={t('Login Info')}
+              >
+                {operationText != null && (
+                  <DetailRow label={t('Operation')} value={operationText} />
+                )}
+                {loginAuditFields.map((field) => (
+                  <DetailRow
+                    key={field.label}
+                    label={field.label}
+                    value={field.value}
+                    mono
+                  />
+                ))}
+              </DetailSection>
             )}
-            {other.subscription_id && (
-              <DetailRow
-                label={t('Instance')}
-                value={`#${other.subscription_id}`}
-                mono
-              />
-            )}
-            {other.subscription_pre_consumed != null && (
-              <DetailRow
-                label={t('Pre-consumed')}
-                value={formatLogQuota(other.subscription_pre_consumed)}
-                mono
-              />
-            )}
-            {other.subscription_post_delta != null &&
-              other.subscription_post_delta !== 0 && (
-                <DetailRow
-                  label={t('Post Delta')}
-                  value={formatLogQuota(other.subscription_post_delta)}
-                  mono
-                />
-              )}
-            {other.subscription_consumed != null && (
-              <DetailRow
-                label={t('Final Consumed')}
-                value={formatLogQuota(other.subscription_consumed)}
-                mono
-              />
-            )}
-            {other.subscription_remain != null && (
-              <DetailRow
-                label={t('Remaining')}
-                value={`${formatLogQuota(other.subscription_remain)}${other.subscription_total != null ? ` / ${formatLogQuota(other.subscription_total)}` : ''}`}
-                mono
-              />
-            )}
-          </DetailSection>
-        )}
 
-        {/* Param override */}
-        {other?.po && Array.isArray(other.po) && other.po.length > 0 && (
-          <DetailSection
-            icon={<Settings2 className='size-3.5' aria-hidden='true' />}
-            iconTone='chart-3'
-            label={`${t('Param Override')} (${other.po.length})`}
-          >
-            {other.po.filter(Boolean).map((line) => {
-              const parsed = parseAuditLine(line)
-              if (!parsed) return null
-              return (
-                <div
-                  key={`${parsed.action}-${parsed.content}`}
-                  className='bg-background/60 flex min-w-0 flex-col gap-1.5 rounded border p-2 sm:flex-row sm:items-start sm:gap-2'
-                >
+            {/* Audio/WebSocket token breakdown */}
+            {hasAudioTokens && other && (
+              <DetailSection
+                icon={<Headphones className='size-3.5' aria-hidden='true' />}
+                iconTone='chart-4'
+                label={t('Audio Tokens')}
+              >
+                {other.audio_input != null && other.audio_input > 0 && (
+                  <DetailRow
+                    label={t('Audio Input')}
+                    value={formatTokens(other.audio_input)}
+                    mono
+                  />
+                )}
+                {other.audio_output != null && other.audio_output > 0 && (
+                  <DetailRow
+                    label={t('Audio Output')}
+                    value={formatTokens(other.audio_output)}
+                    mono
+                  />
+                )}
+                {other.text_input != null && other.text_input > 0 && (
+                  <DetailRow
+                    label={t('Text Input')}
+                    value={formatTokens(other.text_input)}
+                    mono
+                  />
+                )}
+                {other.text_output != null && other.text_output > 0 && (
+                  <DetailRow
+                    label={t('Text Output')}
+                    value={formatTokens(other.text_output)}
+                    mono
+                  />
+                )}
+              </DetailSection>
+            )}
+
+            {/* Reasoning effort */}
+            {other?.reasoning_effort && (
+              <DetailRow
+                label={t('Reasoning Effort')}
+                value={
                   <StatusBadge
-                    variant='neutral'
-                    label={getParamOverrideActionLabel(parsed.action, t)}
-                    className='shrink-0 font-medium'
+                    label={other.reasoning_effort}
+                    variant={reasoningEffortVariant}
+                    size='sm'
                     copyable={false}
                   />
-                  <span className='min-w-0 font-mono text-[11px] leading-relaxed break-all sm:wrap-break-word'>
-                    {parsed.content}
-                  </span>
-                </div>
-              )
-            })}
-          </DetailSection>
-        )}
+                }
+              />
+            )}
 
-        {/* Content */}
-        {details && (
-          <div className='space-y-1.5'>
-            <Label className='text-xs font-semibold'>{t('Content')}</Label>
-            <div className='bg-muted/30 relative min-w-0 overflow-hidden rounded-md border p-2.5'>
-              <Button
-                variant='ghost'
-                size='sm'
-                className='absolute top-1.5 right-1.5 h-5 w-5 p-0'
-                onClick={() => copyToClipboard(details)}
-                title={t('Copy to clipboard')}
-                aria-label={t('Copy to clipboard')}
-              >
-                {copiedText === details ? (
-                  <Check className='size-3 text-green-600' />
-                ) : (
-                  <Copy className='size-3' />
+            {/* System prompt override */}
+            {other?.is_system_prompt_overwritten && (
+              <DetailRow
+                label={t('System Prompt')}
+                value={
+                  <StatusBadge
+                    label={t('Overwritten')}
+                    variant='orange'
+                    size='sm'
+                    copyable={false}
+                  />
+                }
+              />
+            )}
+
+            {other?.response_model && (
+              <DetailSection label={t('Response Model')}>
+                <ResponseModelDetails observation={other.response_model} />
+              </DetailSection>
+            )}
+            {/* Model mapping for logs without response observations */}
+            {!other?.response_model &&
+              other?.is_model_mapped &&
+              other?.upstream_model_name && (
+                <DetailSection label={t('Model Mapping')}>
+                  <DetailRow
+                    label={t('Request Model')}
+                    value={other.origin_model_name || props.log.model_name}
+                    mono
+                  />
+                  <DetailRow
+                    label={t('Actual Model')}
+                    value={other.upstream_model_name}
+                    mono
+                  />
+                </DetailSection>
+              )}
+
+            {/* Token breakdown (for consume/error types with token data) */}
+            {isDisplayableType(props.log.type) && other && (
+              <TokenBreakdown log={props.log} other={other} />
+            )}
+
+            {/* Billing breakdown (consume type) */}
+            {isConsume && other && !isViolation && (
+              <BillingBreakdown
+                log={props.log}
+                other={other}
+                isAdmin={props.isAdmin}
+              />
+            )}
+
+            {/* Tiered pricing breakdown (when billing_mode is tiered_expr) */}
+            {isTieredBilling && other?.expr_b64 && (
+              <DetailSection label={t('Dynamic Pricing')}>
+                {other.image_count !== undefined && (
+                  <DetailRow
+                    label={t('Billable image count')}
+                    value={other.image_count}
+                  />
                 )}
-              </Button>
-              <p className='min-w-0 pr-6 text-xs leading-relaxed break-all whitespace-pre-wrap sm:wrap-break-word'>
-                {details}
-              </p>
-            </div>
+                <DynamicPricingBreakdown
+                  compact
+                  billingExpr={decodeBillingExprB64(other.expr_b64)}
+                  matchedTierLabel={other.matched_tier}
+                  matchedBillingUnit={other.billing_unit}
+                  matchedFixedPrice={other.fixed_price}
+                  requestRules={other.request_rules}
+                  hideCacheColumns={!hasAnyCacheTokens(other)}
+                  usageSchema={billingUsageSchema}
+                  usageFacts={other.usage_facts}
+                />
+              </DetailSection>
+            )}
+
+            {/* Admin billing mode indicator for non-consume */}
+            {props.isAdmin &&
+              !isConsume &&
+              props.log.type !== 6 &&
+              other?.admin_info && (
+                <DetailRow
+                  label={t('Billing Path')}
+                  value={
+                    <span className='flex items-center gap-1'>
+                      {isUsageBillingPathLocal(other.admin_info) ? (
+                        <Monitor className='size-3 text-blue-500' />
+                      ) : (
+                        <Cloud className='size-3 text-emerald-500' />
+                      )}
+                      <span className='text-xs'>
+                        {getUsageBillingPathLabel(t, other.admin_info)}
+                      </span>
+                    </span>
+                  }
+                />
+              )}
+
+            {/* Stream status details */}
+            {other?.stream_status && other.stream_status.status !== 'ok' && (
+              <DetailSection label={t('Stream Status')}>
+                <DetailRow
+                  label={t('Status')}
+                  value={
+                    <StatusBadge
+                      label={other.stream_status.status || t('Error')}
+                      variant='red'
+                      size='sm'
+                      copyable={false}
+                    />
+                  }
+                />
+                {other.stream_status.end_reason && (
+                  <DetailRow
+                    label={t('End Reason')}
+                    value={other.stream_status.end_reason}
+                  />
+                )}
+                {(other.stream_status.error_count ?? 0) > 0 && (
+                  <DetailRow
+                    label={t('Soft Errors')}
+                    value={String(other.stream_status.error_count)}
+                  />
+                )}
+                {other.stream_status.end_error && (
+                  <DetailRow
+                    label={t('End Error')}
+                    value={other.stream_status.end_error}
+                  />
+                )}
+                {Array.isArray(other.stream_status.errors) &&
+                  other.stream_status.errors.length > 0 && (
+                    <pre className='bg-background/60 mt-1 max-h-32 overflow-y-auto rounded border p-2 font-mono text-[11px] leading-relaxed wrap-break-word whitespace-pre-wrap'>
+                      {other.stream_status.errors.join('\n')}
+                    </pre>
+                  )}
+              </DetailSection>
+            )}
+
+            {/* Subscription billing details */}
+            {isSubscription && other && (
+              <DetailSection label={t('Subscription Billing')}>
+                {other.subscription_plan_id && (
+                  <DetailRow
+                    label={t('Plan')}
+                    value={`#${other.subscription_plan_id} ${other.subscription_plan_title || ''}`.trim()}
+                  />
+                )}
+                {other.subscription_id && (
+                  <DetailRow
+                    label={t('Instance')}
+                    value={`#${other.subscription_id}`}
+                    mono
+                  />
+                )}
+                {other.subscription_pre_consumed != null && (
+                  <DetailRow
+                    label={t('Pre-consumed')}
+                    value={formatLogQuota(other.subscription_pre_consumed)}
+                    mono
+                  />
+                )}
+                {other.subscription_post_delta != null &&
+                  other.subscription_post_delta !== 0 && (
+                    <DetailRow
+                      label={t('Post Delta')}
+                      value={formatLogQuota(other.subscription_post_delta)}
+                      mono
+                    />
+                  )}
+                {other.subscription_consumed != null && (
+                  <DetailRow
+                    label={t('Final Consumed')}
+                    value={formatLogQuota(other.subscription_consumed)}
+                    mono
+                  />
+                )}
+                {other.subscription_remain != null && (
+                  <DetailRow
+                    label={t('Remaining')}
+                    value={`${formatLogQuota(other.subscription_remain)}${other.subscription_total != null ? ` / ${formatLogQuota(other.subscription_total)}` : ''}`}
+                    mono
+                  />
+                )}
+              </DetailSection>
+            )}
+
+            {/* Param override */}
+            {other?.po && Array.isArray(other.po) && other.po.length > 0 && (
+              <DetailSection
+                icon={<Settings2 className='size-3.5' aria-hidden='true' />}
+                iconTone='chart-3'
+                label={`${t('Param Override')} (${other.po.length})`}
+              >
+                {other.po.filter(Boolean).map((line) => {
+                  const parsed = parseAuditLine(line)
+                  if (!parsed) return null
+                  return (
+                    <div
+                      key={`${parsed.action}-${parsed.content}`}
+                      className='bg-background/60 flex min-w-0 flex-col gap-1.5 rounded border p-2 sm:flex-row sm:items-start sm:gap-2'
+                    >
+                      <StatusBadge
+                        variant='neutral'
+                        label={getParamOverrideActionLabel(parsed.action, t)}
+                        className='shrink-0 font-medium'
+                        copyable={false}
+                      />
+                      <span className='min-w-0 font-mono text-[11px] leading-relaxed break-all sm:wrap-break-word'>
+                        {parsed.content}
+                      </span>
+                    </div>
+                  )
+                })}
+              </DetailSection>
+            )}
+
+            {/* Content */}
+            {details && (
+              <div className='space-y-1.5'>
+                <Label className='text-xs font-semibold'>{t('Content')}</Label>
+                <div className='bg-muted/30 relative min-w-0 overflow-hidden rounded-md border p-2.5'>
+                  <Button
+                    variant='ghost'
+                    size='sm'
+                    className='absolute top-1.5 right-1.5 h-5 w-5 p-0'
+                    onClick={() => copyToClipboard(details)}
+                    title={t('Copy to clipboard')}
+                    aria-label={t('Copy to clipboard')}
+                  >
+                    {copiedText === details ? (
+                      <Check className='size-3 text-green-600' />
+                    ) : (
+                      <Copy className='size-3' />
+                    )}
+                  </Button>
+                  <p className='min-w-0 pr-6 text-xs leading-relaxed break-all whitespace-pre-wrap sm:wrap-break-word'>
+                    {details}
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
+        </TabsContent>
+        {showRetainedPayload && (
+          <TabsContent value='conversation' className='min-w-0 py-1'>
+            {props.sensitiveVisible === false ? (
+              <div className='bg-muted/30 flex flex-col items-center justify-center gap-2.5 rounded-md border py-10 text-center'>
+                <p className='text-muted-foreground max-w-md text-xs'>
+                  {t('Reveal raw credentials and PII for audit')}
+                </p>
+                {props.onSensitiveVisibleChange && (
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    onClick={() => props.onSensitiveVisibleChange?.(true)}
+                    className='h-8 gap-1.5 text-xs'
+                  >
+                    <Eye className='size-3.5' aria-hidden='true' />
+                    {t('Reveal raw sensitive values')}
+                  </Button>
+                )}
+              </div>
+            ) : (
+              <RetainedPayloadView
+                requestId={requestId}
+                enabled={activeTab === 'conversation'}
+                policyDisabled={payloadRetentionDisabled}
+              />
+            )}
+          </TabsContent>
         )}
-      </div>
+        {showDataMaskingTab && dataMaskingReport && (
+          <TabsContent value='data-masking' className='min-w-0 py-1'>
+            <DataMaskingTabView
+              report={dataMaskingReport}
+              sensitiveVisible={props.sensitiveVisible}
+              onSensitiveVisibleChange={props.onSensitiveVisibleChange}
+            />
+          </TabsContent>
+        )}
+      </Tabs>
     </Dialog>
   )
 }

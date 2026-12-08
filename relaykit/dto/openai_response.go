@@ -354,6 +354,16 @@ type OutputTokenDetails struct {
 	ReasoningTokens int `json:"reasoning_tokens"`
 }
 
+func (u *Usage) GetReasoningTokens() int {
+	if u == nil {
+		return 0
+	}
+	if u.OutputTokensDetails != nil && u.OutputTokensDetails.ReasoningTokens > 0 {
+		return u.OutputTokensDetails.ReasoningTokens
+	}
+	return u.CompletionTokenDetails.ReasoningTokens
+}
+
 type OpenAIResponsesResponse struct {
 	ID                 string             `json:"id"`
 	Object             string             `json:"object"`

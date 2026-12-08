@@ -28,7 +28,11 @@ import type {
   GetLogStatsParams,
   GetLogStatsResponse,
   GetMidjourneyLogsParams,
+  ManagedGroupLogsParams,
+  ManagedGroupLogsResponse,
+  GetRelayCallArchiveResponse,
   GetTaskLogsParams,
+  RelayCallArchive,
   TaskArtifactsResponse,
   UserInfo,
 } from './types'
@@ -54,7 +58,18 @@ async function fetchLogs<T>(
   })
   const path = buildApiPath(endpoint, isAdmin)
   const res = await api.get(`${path}?${queryParams}`)
-  return res.data
+  const response = res.data as GetLogsResponse
+  if (endpoint === '/api/log' && response.data) {
+    const items = response.data.items as UsageLog[]
+    response.data = {
+      ...response.data,
+      items: items.map((item) => ({
+        ...item,
+        request_id: typeof item.request_id === 'string' ? item.request_id : '',
+      })),
+    }
+  }
+  return response
 }
 
 async function fetchLogStats<T>(
@@ -81,12 +96,32 @@ export const getUserLogs = (
   params: Omit<GetLogsParams, 'username' | 'channel'> = {}
 ) => fetchLogs('/api/log', params, false)
 
+export async function getManagedGroupLogs(
+  params: ManagedGroupLogsParams
+): Promise<ManagedGroupLogsResponse> {
+  const res = await api.get<ManagedGroupLogsResponse>(
+    '/api/log/managed-groups',
+    { params }
+  )
+  return res.data
+}
+
 export const getLogStats = (params: GetLogStatsParams = {}) =>
   fetchLogStats('/api/log', params, true)
 
 export const getUserLogStats = (
   params: Omit<GetLogStatsParams, 'username' | 'channel'> = {}
 ) => fetchLogStats('/api/log', params, false)
+
+export async function getRelayCallArchive(
+  requestId: string
+): Promise<RelayCallArchive | null> {
+  const res = await api.get<GetRelayCallArchiveResponse>(
+    `/api/log/archive/${encodeURIComponent(requestId)}`
+  )
+  if (!res.data.success) throw createServerError(res.data)
+  return res.data.data ?? null
+}
 
 /**
  * Stream the logs matching params, newest first. The server sends one JSON

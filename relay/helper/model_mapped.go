@@ -11,55 +11,63 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// ResolveMappedModelName resolves chained channel model_mapping redirects
+// (including reasoning base-model fallback) and detects redirect cycles.
+func ResolveMappedModelName(modelMapping string, originModel string) (string, bool, error) {
+	if modelMapping == "" || modelMapping == "{}" || originModel == "" {
+		return originModel, false, nil
+	}
+	modelMap := make(map[string]string)
+	if err := rootcommon.Unmarshal([]byte(modelMapping), &modelMap); err != nil {
+		return "", false, fmt.Errorf("unmarshal_model_mapping_failed")
+	}
+
+	currentModel := originModel
+	visitedModels := map[string]bool{
+		currentModel: true,
+	}
+	isMapped := false
+	for {
+		mappedModel, exists := modelMap[currentModel]
+		baseModel := hostreasoning.BaseModelName(currentModel)
+		if (!exists || mappedModel == "") && baseModel != currentModel {
+			mappedModel, exists = modelMap[baseModel]
+		}
+		if !exists || mappedModel == "" {
+			break
+		}
+		if visitedModels[mappedModel] {
+			if mappedModel == currentModel {
+				if currentModel == originModel {
+					return originModel, false, nil
+				}
+				isMapped = true
+				break
+			}
+			return "", false, errors.New("model_mapping_contains_cycle")
+		}
+		visitedModels[mappedModel] = true
+		currentModel = mappedModel
+		isMapped = true
+	}
+	if !isMapped {
+		return originModel, false, nil
+	}
+	return currentModel, true, nil
+}
+
 func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.Request) error {
 	if info.ChannelMeta == nil {
 		info.ChannelMeta = &relaycommon.ChannelMeta{}
 	}
 
-	// map model name
-	modelMapping := c.GetString("model_mapping")
-	if modelMapping != "" && modelMapping != "{}" {
-		modelMap := make(map[string]string)
-		err := rootcommon.Unmarshal([]byte(modelMapping), &modelMap)
-		if err != nil {
-			return fmt.Errorf("unmarshal_model_mapping_failed")
-		}
-
-		// 支持链式模型重定向，最终使用链尾的模型
-		currentModel := info.OriginModelName
-		visitedModels := map[string]bool{
-			currentModel: true,
-		}
-		for {
-			mappedModel, exists := modelMap[currentModel]
-			baseModel := hostreasoning.BaseModelName(currentModel)
-			if (!exists || mappedModel == "") && baseModel != currentModel {
-				mappedModel, exists = modelMap[baseModel]
-			}
-			if exists && mappedModel != "" {
-				// 模型重定向循环检测，避免无限循环
-				if visitedModels[mappedModel] {
-					if mappedModel == currentModel {
-						if currentModel == info.OriginModelName {
-							info.IsModelMapped = false
-							return nil
-						}
-
-						info.IsModelMapped = true
-						break
-					}
-					return errors.New("model_mapping_contains_cycle")
-				}
-				visitedModels[mappedModel] = true
-				currentModel = mappedModel
-				info.IsModelMapped = true
-			} else {
-				break
-			}
-		}
-		if info.IsModelMapped {
-			info.UpstreamModelName = currentModel
-		}
+	mappedModel, isMapped, err := ResolveMappedModelName(c.GetString("model_mapping"), info.OriginModelName)
+	if err != nil {
+		return err
+	}
+	info.IsModelMapped = isMapped
+	if isMapped {
+		info.UpstreamModelName = mappedModel
 	}
 
 	if request != nil {

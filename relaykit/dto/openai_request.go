@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -1129,6 +1130,7 @@ func (r OpenAIResponsesRequest) MarshalJSON() ([]byte, error) {
 func (r *OpenAIResponsesRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	var fileMeta = make([]*types.FileMeta, 0)
 	var texts = make([]string, 0)
+	partial := false
 
 	if r.Input != nil {
 		inputs := r.ParseInput()
@@ -1152,6 +1154,7 @@ func (r *OpenAIResponsesRequest) GetTokenCountMeta() *types.TokenCountMeta {
 				texts = append(texts, input.Text)
 			}
 		}
+		texts, partial = appendResponsesInputAuditTexts(texts, r.Input)
 	}
 
 	if len(r.Instructions) > 0 {
@@ -1184,10 +1187,168 @@ func (r *OpenAIResponsesRequest) GetTokenCountMeta() *types.TokenCountMeta {
 	}
 
 	return &types.TokenCountMeta{
-		CombineText: strings.Join(texts, "\n"),
-		Files:       fileMeta,
-		MaxTokens:   int(lo.FromPtrOr(r.MaxOutputTokens, uint(0))),
+		CombineText:       strings.Join(texts, "\n"),
+		TokenCountPartial: partial,
+		Files:             fileMeta,
+		MaxTokens:         int(lo.FromPtrOr(r.MaxOutputTokens, uint(0))),
 	}
+}
+
+func appendResponsesInputAuditTexts(texts []string, rawInput json.RawMessage) ([]string, bool) {
+	inputType := kitutil.GetJsonType(rawInput)
+	if inputType == "string" {
+		return texts, false
+	}
+	if inputType != "array" {
+		return texts, true
+	}
+
+	var rawItems []json.RawMessage
+	if err := kitutil.Unmarshal(rawInput, &rawItems); err != nil {
+		return texts, true
+	}
+
+	partial := false
+	for _, rawItem := range rawItems {
+		if kitutil.GetJsonType(rawItem) != "object" {
+			partial = true
+			continue
+		}
+
+		var item map[string]json.RawMessage
+		if err := kitutil.Unmarshal(rawItem, &item); err != nil {
+			partial = true
+			continue
+		}
+
+		var itemType string
+		rawType, ok := item["type"]
+		if !ok || kitutil.Unmarshal(rawType, &itemType) != nil {
+			partial = true
+			continue
+		}
+
+		switch itemType {
+		case "message":
+			if kitutil.GetJsonType(item["content"]) == "string" {
+				continue
+			}
+
+			var contentItems []map[string]json.RawMessage
+			if err := kitutil.Unmarshal(item["content"], &contentItems); err != nil {
+				partial = true
+				continue
+			}
+			for _, contentItem := range contentItems {
+				var contentType string
+				rawContentType, ok := contentItem["type"]
+				if !ok || kitutil.Unmarshal(rawContentType, &contentType) != nil {
+					partial = true
+					continue
+				}
+				switch contentType {
+				case "input_text", "output_text":
+					// ParseInput already includes this text.
+				case "input_image", "input_file":
+					// Local media estimates cannot fully reproduce upstream token usage.
+					partial = true
+				default:
+					partial = true
+				}
+			}
+		case "function_call", "custom_tool_call":
+			// ParseInput already includes tool names and arguments.
+		case "function_call_output", "custom_tool_call_output":
+			// ParseInput covers string and array outputs; structured outputs are only counted here.
+			outputType := kitutil.GetJsonType(item["output"])
+			if outputType == "string" || outputType == "array" {
+				continue
+			}
+			// An embedded data URL is media, not text: counting its Base64 would
+			// inflate the pre-consume estimate by orders of magnitude.
+			if strings.Contains(string(item["output"]), ";base64,") {
+				partial = true
+				continue
+			}
+			texts = appendResponsesRawJSONText(texts, item["output"])
+		case "additional_tools":
+			texts = appendResponsesRawJSONText(texts, item["tools"])
+		case "reasoning":
+			texts = appendResponsesReasoningFieldTexts(texts, item["summary"])
+			texts = appendResponsesReasoningFieldTexts(texts, item["content"])
+			if encrypted := item["encrypted_content"]; len(encrypted) > 0 && kitutil.GetJsonType(encrypted) != "null" {
+				partial = true
+			}
+		default:
+			partial = true
+		}
+	}
+	return texts, partial
+}
+
+func appendResponsesJSONString(texts []string, raw json.RawMessage) []string {
+	if len(raw) == 0 || kitutil.GetJsonType(raw) != "string" {
+		return texts
+	}
+
+	var value string
+	if err := kitutil.Unmarshal(raw, &value); err != nil || value == "" {
+		return texts
+	}
+	return append(texts, value)
+}
+
+func appendResponsesRawJSONText(texts []string, raw json.RawMessage) []string {
+	if len(raw) == 0 || kitutil.GetJsonType(raw) == "null" {
+		return texts
+	}
+	if kitutil.GetJsonType(raw) == "string" {
+		return appendResponsesJSONString(texts, raw)
+	}
+
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return texts
+	}
+	return append(texts, trimmed)
+}
+
+func appendResponsesReasoningFieldTexts(texts []string, raw json.RawMessage) []string {
+	if len(raw) == 0 || kitutil.GetJsonType(raw) == "null" {
+		return texts
+	}
+	if kitutil.GetJsonType(raw) == "string" {
+		return appendResponsesJSONString(texts, raw)
+	}
+
+	var value any
+	if err := kitutil.Unmarshal(raw, &value); err != nil {
+		return texts
+	}
+	return collectResponsesReasoningText(texts, value, "")
+}
+
+func collectResponsesReasoningText(texts []string, value any, key string) []string {
+	switch typed := value.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(typed))
+		for childKey := range typed {
+			keys = append(keys, childKey)
+		}
+		sort.Strings(keys)
+		for _, childKey := range keys {
+			texts = collectResponsesReasoningText(texts, typed[childKey], childKey)
+		}
+	case []any:
+		for _, child := range typed {
+			texts = collectResponsesReasoningText(texts, child, key)
+		}
+	case string:
+		if typed != "" && (key == "text" || key == "summary" || key == "content") {
+			texts = append(texts, typed)
+		}
+	}
+	return texts
 }
 
 func (r *OpenAIResponsesRequest) IsStream(c *http.Request) bool {

@@ -118,6 +118,16 @@ export const LOG_TYPE_FILTERS = [
   ),
 ] as const
 
+export const LOG_DATA_MASKING_ALL_VALUE = 'all' as const
+
+export const LOG_DATA_MASKING_FILTERS = [
+  { label: 'All data masking', value: LOG_DATA_MASKING_ALL_VALUE },
+  { label: 'Sensitive data hit', value: 'hit' },
+  { label: 'Sensitive data replaced', value: 'replaced' },
+  { label: 'Incomplete coverage', value: 'incomplete' },
+  { label: 'Scanned (no match)', value: 'clean' },
+] as const
+
 // ============================================================================
 // Drawing Logs (MjProxy) Constants
 // ============================================================================

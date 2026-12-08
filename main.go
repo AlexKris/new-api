@@ -120,6 +120,12 @@ func main() {
 
 	// 数据看板
 	go model.UpdateQuotaData()
+	dmWorkerCtx, cancelDMWorker := context.WithCancel(context.Background())
+	defer cancelDMWorker()
+	model.StartDataMaskingStatsWorker(dmWorkerCtx)
+	if service.RelayCallArchiveEnabled() {
+		go service.CleanRelayCallArchivesLoop()
+	}
 
 	if os.Getenv("CHANNEL_UPDATE_FREQUENCY") != "" {
 		frequency, err := strconv.Atoi(os.Getenv("CHANNEL_UPDATE_FREQUENCY"))
@@ -242,6 +248,10 @@ func main() {
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()
 	}
+	cancelDMWorker()
+	if err := model.WaitDataMaskingWorkerShutdown(); err != nil {
+		common.SysError(common.LogText("failed to flush data masking stats on shutdown: %s", err.Error()))
+	}
 	common.SysLog(common.LogText("server exited"))
 }
 
@@ -349,6 +359,7 @@ func InitResources() error {
 	if err != nil {
 		return err
 	}
+	model.InitDataMaskingVaultBacking()
 
 	perfmetrics.Init()
 

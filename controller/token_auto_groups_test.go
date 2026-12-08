@@ -43,11 +43,14 @@ func setupTokenAutoGroupsControllerTest(t *testing.T) *model.User {
 	db := setupTokenControllerTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.User{}))
 	user := &model.User{
-		Id:       101,
-		Username: "token-auto-user",
-		Password: "password",
-		Group:    "default",
-		Status:   common.UserStatusEnabled,
+		Id:          101,
+		Username:    "token-auto-user",
+		Password:    "password",
+		Group:       "default",
+		Status:      common.UserStatusEnabled,
+		Role:        common.RoleCommonUser,
+		AffCode:     "token-auto-user-aff",
+		AuthVersion: 1,
 	}
 	require.NoError(t, db.Create(user).Error)
 	return user
@@ -100,7 +103,7 @@ func TestAddTokenEmptyAutoGroupsInheritGlobalAuto(t *testing.T) {
 			require.NoError(t, model.DB.Where("name = ?", request["name"]).First(&token).Error)
 			assert.Empty(t, token.AutoGroups)
 			assert.True(t, token.CrossGroupRetry)
-			payload, err := common.Marshal(buildMaskedTokenResponse(&token))
+			payload, err := common.Marshal(buildMaskedTokenResponse(&token, false))
 			require.NoError(t, err)
 			var responseData map[string]any
 			require.NoError(t, common.Unmarshal(payload, &responseData))

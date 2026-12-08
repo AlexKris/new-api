@@ -453,30 +453,20 @@ func GetCompletionRatioInfo(name string) CompletionRatioInfo {
 
 // ResolveCompletionRatio applies relay's enforced and fallback ratios to a
 // configuration snapshot or draft without consulting mutable saved settings.
+// A configured completion ratio always wins over the hardcoded table; the
+// table only reports Locked when nothing is configured.
 func ResolveCompletionRatio(name string, configured *float64) CompletionRatioInfo {
 	name = FormatMatchingModelName(name)
-	if strings.Contains(name, "/") && configured != nil {
-		return CompletionRatioInfo{Ratio: *configured}
-	}
-
-	hardCodedRatio, locked := getHardcodedCompletionModelRatio(name)
-	if locked {
-		return CompletionRatioInfo{
-			Ratio:  hardCodedRatio,
-			Locked: true,
-		}
-	}
-
 	if configured != nil {
 		return CompletionRatioInfo{
 			Ratio:  *configured,
 			Locked: false,
 		}
 	}
-
+	hardCodedRatio, locked := getHardcodedCompletionModelRatio(name)
 	return CompletionRatioInfo{
 		Ratio:  hardCodedRatio,
-		Locked: false,
+		Locked: locked,
 	}
 }
 

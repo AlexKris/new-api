@@ -50,6 +50,43 @@ export interface FlowQuotaDataItem {
   quota?: number
 }
 
+export interface ManagedGroupTokenUsageItem {
+  token_id: number
+  token_name: string
+  model_name: string
+  use_group: string
+  request_count: number
+  token_used: number
+  quota: number
+}
+
+export interface ManagedGroupTokenState {
+  remain_quota: number
+  used_quota: number
+  unlimited_quota: boolean
+  deleted: boolean
+}
+
+export interface ManagedGroupTokenUsageResponse {
+  groups: string[]
+  group_descriptions: Record<string, string>
+  summary: {
+    request_count: number
+    token_used: number
+    quota: number
+  }
+  items: ManagedGroupTokenUsageItem[]
+  token_states?: Record<string, ManagedGroupTokenState>
+}
+
+export interface ManagedGroupTokenUsageParams {
+  start_timestamp: number
+  end_timestamp: number
+  group?: string
+  token_id?: number
+  model_name?: string
+}
+
 export type FlowMetric = 'quota' | 'tokens' | 'requests'
 
 export type FlowOverflowMode = 'aggregate' | 'hide'

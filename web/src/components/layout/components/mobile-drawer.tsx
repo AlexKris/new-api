@@ -31,6 +31,7 @@ import { useUserDisplay } from '@/hooks/use-user-display'
 import type { AuthUser } from '@/stores/auth-store'
 
 import { MOBILE_DRAWER_ANIMATION, MOBILE_DRAWER_CONFIG } from '../constants'
+import { getTopNavEntries } from '../lib/top-nav-entries'
 import type { TopNavLink } from '../types'
 
 /**
@@ -274,9 +275,9 @@ export function MobileDrawer({
                   </div>
                 ) : (
                   <AnimatePresence>
-                    {mobileLinksList.map((link) => (
+                    {getTopNavEntries(mobileLinksList).map(({ link, key }) => (
                       <motion.div
-                        key={link.href}
+                        key={key}
                         className='border-border border-b p-2.5 last:border-b-0'
                         variants={MOBILE_DRAWER_ANIMATION.menuItem as Variants}
                       >

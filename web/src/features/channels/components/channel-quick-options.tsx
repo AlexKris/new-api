@@ -69,23 +69,31 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
   const id = useId()
   const formContext = useFormContext<ChannelFormValues>()
   const form = props.form ?? formContext
-  const [passthrough, headerOverride, autoBan, modelCheck, websocket] =
-    useWatch({
-      control: form.control,
-      name: [
-        'pass_through_body_enabled',
-        'header_override',
-        'auto_ban',
-        'upstream_model_update_check_enabled',
-        'responses_websocket_enabled',
-      ],
-    })
+  const [
+    passthrough,
+    headerOverride,
+    autoBan,
+    modelCheck,
+    websocket,
+    billByMappedModel,
+  ] = useWatch({
+    control: form.control,
+    name: [
+      'pass_through_body_enabled',
+      'header_override',
+      'auto_ban',
+      'upstream_model_update_check_enabled',
+      'responses_websocket_enabled',
+      'bill_by_mapped_model',
+    ],
+  })
   const sensitiveDisabled = props.sensitiveLocked || props.disabled
   const setOption = (
     name:
       | 'pass_through_body_enabled'
       | 'upstream_model_update_check_enabled'
-      | 'responses_websocket_enabled',
+      | 'responses_websocket_enabled'
+      | 'bill_by_mapped_model',
     value: boolean
   ) => form.setValue(name, value, { shouldDirty: true, shouldValidate: true })
   // The header switch is a shortcut for the "*" rule in Request Header
@@ -138,6 +146,19 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
         })
       },
       disabled: sensitiveDisabled || headerPassthroughState === 'invalid',
+    })
+    options.push({
+      key: 'bill-by-mapped-model',
+      label: t('Bill by mapped model'),
+      description:
+        passthrough === true
+          ? t('Inactive while Pass Through Body is enabled')
+          : t(
+              'Charge mapped requests at the target upstream model price instead of the client-requested model'
+            ),
+      checked: billByMappedModel === true,
+      onCheckedChange: (value) => setOption('bill_by_mapped_model', value),
+      disabled: sensitiveDisabled || passthrough === true,
     })
   }
   options.push({

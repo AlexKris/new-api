@@ -22,6 +22,8 @@ import { z } from 'zod'
 // API Key Schema & Types
 // ============================================================================
 
+export type TokenDataMaskingMode = 'inherit' | 'enabled' | 'exempt'
+
 export const apiKeySchema = z.object({
   id: z.number(),
   name: z.string(),
@@ -46,6 +48,9 @@ export const apiKeySchema = z.object({
   model_limits_enabled: z.boolean(),
   model_limits: z.string().nullish().default(''),
   allow_ips: z.string().nullish().default(''),
+  disable_payload_retention: z.boolean().optional(),
+  data_masking_enabled: z.boolean().optional(),
+  data_masking_mode: z.enum(['inherit', 'enabled', 'exempt']).optional(),
   allow_user_quota_query: z.boolean().optional().default(false),
 })
 
@@ -64,6 +69,10 @@ export interface ApiResponse<T = unknown> {
 export interface GetApiKeysParams {
   p?: number
   size?: number
+  status?: string
+  group?: string
+  sort_by?: ApiKeySortBy
+  sort_order?: ApiKeySortOrder
 }
 
 export interface GetApiKeysResponse {
@@ -82,7 +91,28 @@ export interface SearchApiKeysParams {
   token?: string
   p?: number
   size?: number
+  status?: string
+  group?: string
+  sort_by?: ApiKeySortBy
+  sort_order?: ApiKeySortOrder
 }
+
+export interface ApiKeyGroupCount {
+  group: string
+  count: number
+}
+
+export type ApiKeySortBy =
+  | 'id'
+  | 'name'
+  | 'status'
+  | 'quota'
+  | 'group'
+  | 'created_time'
+  | 'accessed_time'
+  | 'expired_time'
+
+export type ApiKeySortOrder = 'asc' | 'desc'
 
 export interface ApiKeyFormData {
   name: string
@@ -96,6 +126,9 @@ export interface ApiKeyFormData {
   group: string
   auto_groups: string[]
   cross_group_retry: boolean
+  disable_payload_retention?: boolean
+  data_masking_enabled?: boolean
+  data_masking_mode?: TokenDataMaskingMode
 }
 
 export interface TokenAutoGroupsConfig {

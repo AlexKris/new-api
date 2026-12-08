@@ -6,7 +6,10 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/service/datamask"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -75,7 +78,118 @@ type Log struct {
 	Ip                string `json:"ip" gorm:"index;default:''"`
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
 	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
+	DataMaskingState  *int   `json:"-" gorm:"type:smallint"`
 	Other             string `json:"other"`
+}
+
+const (
+	LogDataMaskingNone       = 0
+	LogDataMaskingClean      = 1
+	LogDataMaskingDetected   = 2
+	LogDataMaskingReplaced   = 3
+	LogDataMaskingIncomplete = 4
+	LogDataMaskingSevereNew  = 5
+
+	LogDataMaskingFilterAll        = "all"
+	LogDataMaskingFilterSevereNew  = "severe_new"
+	LogDataMaskingFilterHit        = "hit"
+	LogDataMaskingFilterReplaced   = "replaced"
+	LogDataMaskingFilterIncomplete = "incomplete"
+	LogDataMaskingFilterClean      = "clean"
+)
+
+func classifyDataMaskingReport(rep datamask.Report) *int {
+	incomplete := rep.Truncated || len(rep.Errors) > 0
+	hasHits := false
+	for _, count := range rep.Hits {
+		if count > 0 {
+			hasHits = true
+			break
+		}
+	}
+	state := LogDataMaskingClean
+	switch {
+	case rep.Replaced > 0:
+		switch {
+		case incomplete:
+			state = LogDataMaskingIncomplete
+		case rep.NovelSevereHits > 0:
+			state = LogDataMaskingSevereNew
+		default:
+			state = LogDataMaskingReplaced
+		}
+	case hasHits:
+		if rep.Mode == "replace" && incomplete {
+			state = LogDataMaskingIncomplete
+		} else {
+			state = LogDataMaskingDetected
+		}
+	case incomplete:
+		state = LogDataMaskingIncomplete
+	}
+	return &state
+}
+
+func decodeDataMaskingReport(raw any) (datamask.Report, bool) {
+	switch value := raw.(type) {
+	case datamask.Report:
+		return value, true
+	case *datamask.Report:
+		if value != nil {
+			return *value, true
+		}
+		return datamask.Report{}, false
+	default:
+		if raw == nil {
+			return datamask.Report{}, false
+		}
+		encoded, err := common.Marshal(raw)
+		if err != nil {
+			return datamask.Report{}, false
+		}
+		var rep datamask.Report
+		if err := common.Unmarshal(encoded, &rep); err != nil {
+			return datamask.Report{}, false
+		}
+		return rep, true
+	}
+}
+
+func deriveLogDataMaskingState(c *gin.Context, other *LogOther) *int {
+	if c != nil {
+		if raw, ok := common.GetContextKey(c, constant.ContextKeyDataMasking); ok && raw != nil {
+			if rep, ok := decodeDataMaskingReport(raw); ok {
+				return classifyDataMaskingReport(rep)
+			}
+		}
+	}
+	if other != nil && other.adminInfo != nil {
+		if raw, ok := other.adminInfo["data_masking"]; ok && raw != nil {
+			if rep, ok := decodeDataMaskingReport(raw); ok {
+				return classifyDataMaskingReport(rep)
+			}
+		}
+	}
+	return nil
+}
+
+func applyLogDataMaskingFilter(tx *gorm.DB, prefix string, mode string) (*gorm.DB, error) {
+	switch strings.TrimSpace(mode) {
+	case "", LogDataMaskingFilterAll:
+		return tx, nil
+	case LogDataMaskingFilterSevereNew:
+		return tx.Where(prefix+"data_masking_state >= ? AND "+prefix+"data_masking_state = ?", LogDataMaskingDetected, LogDataMaskingSevereNew), nil
+	case LogDataMaskingFilterHit:
+		return tx.Where(prefix+"data_masking_state >= ? AND "+prefix+"data_masking_state IN ?", LogDataMaskingDetected, []int{LogDataMaskingDetected, LogDataMaskingReplaced, LogDataMaskingSevereNew}), nil
+	case LogDataMaskingFilterReplaced:
+		return tx.Where(prefix+"data_masking_state >= ? AND "+prefix+"data_masking_state IN ?", LogDataMaskingDetected, []int{LogDataMaskingReplaced, LogDataMaskingSevereNew}), nil
+	case LogDataMaskingFilterIncomplete:
+		return tx.Where(prefix+"data_masking_state >= ? AND "+prefix+"data_masking_state = ?", LogDataMaskingDetected, LogDataMaskingIncomplete), nil
+	case LogDataMaskingFilterClean:
+		return tx.Where(prefix+"data_masking_state = ?", LogDataMaskingClean), nil
+	default:
+		return nil, common.NewMessage("Invalid data masking filter")
+	}
 }
 
 // don't use iota, avoid change log type value
@@ -98,7 +212,11 @@ func ensureLogRequestId(log *Log) {
 
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
-	return LOG_DB.Create(log).Error
+	if err := LOG_DB.Create(log).Error; err != nil {
+		return err
+	}
+	NotifyDataMaskingLogWritten(log)
+	return nil
 }
 
 func clickHouseLogOrder(prefix string) string {
@@ -277,7 +395,12 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 
 func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string, tokenName string, content string, tokenId int, useTimeSeconds int,
 	isStream bool, group string, other *LogOther) {
-	logger.LogInfo(c, common.LogText("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content=%s", userId, channelId, modelName, tokenName, common.LocalLogPreview(content)))
+	if CurrentRequestPolicy().DataMasking.Mode == operation_setting.DataMaskingModeReplace ||
+		common.GetContextKeyBool(c, constant.ContextKeyDataMaskingProtectionRequired) {
+		logger.LogInfo(c, common.LogText("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content_bytes=%d", userId, channelId, modelName, tokenName, len(content)))
+	} else {
+		logger.LogInfo(c, common.LogText("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content=%s", userId, channelId, modelName, tokenName, common.LocalLogPreview(content)))
+	}
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
@@ -313,6 +436,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 		}(),
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
+		DataMaskingState:  deriveLogDataMaskingState(c, other),
 		Other:             otherStr,
 	}
 	err := createLog(log)
@@ -340,7 +464,8 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	if !common.LogConsumeEnabled {
 		return
 	}
-	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
+	logger.LogInfo(c, common.LogText("record consume log: userId=%d, channelId=%d, tokenId=%d, model=%s, group=%s, promptTokens=%d, completionTokens=%d, quota=%d, useTime=%d, isStream=%t",
+		userId, params.ChannelId, params.TokenId, params.ModelName, params.Group, params.PromptTokens, params.CompletionTokens, params.Quota, params.UseTimeSeconds, params.IsStream))
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
@@ -379,6 +504,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		}(),
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
+		DataMaskingState:  deriveLogDataMaskingState(c, other),
 		Other:             otherStr,
 	}
 	err := createLog(log)
@@ -400,6 +526,8 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			Quota:               params.Quota,
 			CreatedAt:           createdAt,
 			TokenUsed:           params.PromptTokens + params.CompletionTokens,
+			PromptTokens:        int64(params.PromptTokens),
+			CompletionTokens:    int64(params.CompletionTokens),
 			CacheReadTokens:     int64(cacheReadTokens),
 			CacheCreationTokens: int64(cacheCreationTokens),
 			UseGroup:            params.Group,
@@ -437,18 +565,19 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	createdAt := common.GetTimestamp()
 	other := params.Other
 	log := &Log{
-		UserId:    params.UserId,
-		Username:  username,
-		CreatedAt: createdAt,
-		Type:      params.LogType,
-		Content:   other.setContent(params.Content),
-		TokenName: tokenName,
-		ModelName: params.ModelName,
-		Quota:     params.Quota,
-		ChannelId: params.ChannelId,
-		TokenId:   params.TokenId,
-		Group:     params.Group,
-		Other:     other.JSONString(),
+		UserId:           params.UserId,
+		Username:         username,
+		CreatedAt:        createdAt,
+		Type:             params.LogType,
+		Content:          other.setContent(params.Content),
+		TokenName:        tokenName,
+		ModelName:        params.ModelName,
+		Quota:            params.Quota,
+		ChannelId:        params.ChannelId,
+		TokenId:          params.TokenId,
+		Group:            params.Group,
+		DataMaskingState: deriveLogDataMaskingState(nil, other),
+		Other:            other.JSONString(),
 	}
 	err := createLog(log)
 	if err != nil {
@@ -474,7 +603,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 }
 
 // LogFilter is the usage-log search shared by the log list and the log export.
-// Username and Channel are administrator filters.
+// Username, Channel, and DataMasking are administrator filters.
 type LogFilter struct {
 	Type              int
 	StartTimestamp    int64
@@ -486,6 +615,7 @@ type LogFilter struct {
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
+	DataMasking       string
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -518,9 +648,23 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 		tx = tx.Where("logs.channel_id = ?", f.Channel)
 	}
 	if f.Group != "" {
-		tx = tx.Where("logs."+logGroupCol+" = ?", f.Group)
+		tx = applyLogGroupFilter(tx, "logs."+logGroupCol, f.Group)
+	}
+	if tx, err = applyLogDataMaskingFilter(tx, "logs.", f.DataMasking); err != nil {
+		return nil, err
 	}
 	return tx, nil
+}
+
+func applyLogGroupFilter(tx *gorm.DB, col string, group string) *gorm.DB {
+	if group == "" {
+		return tx
+	}
+	expanded, _ := ExpandGroupNamesWithAliases([]string{group})
+	if len(expanded) <= 1 {
+		return tx.Where(col+" = ?", group)
+	}
+	return tx.Where(col+" IN ?", expanded)
 }
 
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
@@ -686,7 +830,7 @@ type Stat struct {
 	Tpm   int `json:"tpm"`
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, dataMasking ...string) (stat Stat, err error) {
 	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询
@@ -719,8 +863,16 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 		rpmTpmQuery = rpmTpmQuery.Where("channel_id = ?", channel)
 	}
 	if group != "" {
-		tx = tx.Where(logGroupCol+" = ?", group)
-		rpmTpmQuery = rpmTpmQuery.Where(logGroupCol+" = ?", group)
+		tx = applyLogGroupFilter(tx, logGroupCol, group)
+		rpmTpmQuery = applyLogGroupFilter(rpmTpmQuery, logGroupCol, group)
+	}
+	if len(dataMasking) > 0 && dataMasking[0] != "" {
+		if tx, err = applyLogDataMaskingFilter(tx, "", dataMasking[0]); err != nil {
+			return stat, err
+		}
+		if rpmTpmQuery, err = applyLogDataMaskingFilter(rpmTpmQuery, "", dataMasking[0]); err != nil {
+			return stat, err
+		}
 	}
 
 	tx = tx.Where("type = ?", LogTypeConsume)
@@ -809,6 +961,11 @@ func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (i
 	result := LOG_DB.WithContext(ctx).Where("created_at < ?", targetTimestamp).Limit(limit).Delete(&Log{})
 	if nil != result.Error {
 		return 0, result.Error
+	}
+	if remaining, countErr := CountOldLog(ctx, targetTimestamp); countErr == nil && remaining == 0 {
+		if err := DeleteOldDataMaskingStats(ctx, targetTimestamp); err != nil {
+			return result.RowsAffected, err
+		}
 	}
 	return result.RowsAffected, nil
 }

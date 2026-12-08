@@ -677,23 +677,31 @@ func TestChannelSettingsHTTPTransportJSONRoundTrip(t *testing.T) {
 	assert.NotContains(t, string(encoded), "http_protocol")
 	assert.NotContains(t, string(encoded), "http2_connection_shards")
 	assert.NotContains(t, string(encoded), "tls_insecure_skip_verify")
+	assert.NotContains(t, string(encoded), "data_masking_enabled")
+	assert.NotContains(t, string(encoded), "bill_by_mapped_model")
 
 	explicit := ChannelSettings{
 		Proxy:                 "socks5://127.0.0.1:1080",
 		HTTPProtocol:          HTTPProtocolHTTP1,
 		HTTP2ConnectionShards: 1,
 		TLSInsecureSkipVerify: true,
+		DataMaskingEnabled:    true,
+		BillByMappedModel:     true,
 	}
 	encoded, err = json.Marshal(explicit)
 	require.NoError(t, err)
 	assert.Contains(t, string(encoded), `"http_protocol":"http1"`)
 	assert.Contains(t, string(encoded), `"tls_insecure_skip_verify":true`)
+	assert.Contains(t, string(encoded), `"data_masking_enabled":true`)
+	assert.Contains(t, string(encoded), `"bill_by_mapped_model":true`)
 
 	var decoded ChannelSettings
 	require.NoError(t, json.Unmarshal(encoded, &decoded))
 	assert.Equal(t, explicit.HTTPProtocol, decoded.HTTPProtocol)
 	assert.Equal(t, 1, decoded.HTTP2ConnectionShards)
 	assert.True(t, decoded.TLSInsecureSkipVerify)
+	assert.True(t, decoded.DataMaskingEnabled)
+	assert.True(t, decoded.BillByMappedModel)
 
 	sharded := ChannelSettings{HTTP2ConnectionShards: 4}
 	encoded, err = json.Marshal(sharded)

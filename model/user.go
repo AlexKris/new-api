@@ -816,17 +816,28 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 	}
 	newUser := *user
 	current := User{}
-	if err = tx.First(&current, user.Id).Error; err != nil {
+	if err = lockForUpdate(tx).First(&current, user.Id).Error; err != nil {
 		return err
 	}
 	// Updates(struct) ignores zero values. Match that behavior when deciding
 	// whether this request actually changes authentication-sensitive state;
 	// partial self-profile updates intentionally leave role/status/group empty.
-	authChanged := (updatePassword && current.Password != newUser.Password) ||
-		(newUser.Role != 0 && current.Role != newUser.Role) ||
-		(newUser.Status != 0 && current.Status != newUser.Status) ||
-		(newUser.Group != "" && current.Group != newUser.Group)
+	passwordChanged := updatePassword && current.Password != newUser.Password
+	roleChanged := newUser.Role != 0 && current.Role != newUser.Role
+	statusChanged := newUser.Status != 0 && current.Status != newUser.Status
+	groupChanged := newUser.Group != "" && current.Group != newUser.Group
+	authChanged := passwordChanged || roleChanged || statusChanged || groupChanged
 	if authChanged {
+		if passwordChanged || roleChanged || (statusChanged && newUser.Status == common.UserStatusDisabled) {
+			if err = tx.Model(&User{}).Where("id = ?", user.Id).Update("access_token", nil).Error; err != nil {
+				return err
+			}
+			if tx.Migrator().HasTable(&UserAccessToken{}) {
+				if _, err = DeleteUserAccessTokensWithTx(tx, user.Id); err != nil {
+					return err
+				}
+			}
+		}
 		newUser.AuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {
 			return err
@@ -868,11 +879,19 @@ func (user *User) Edit(updatePassword bool) error {
 }
 
 func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
+	_, err := user.EditWithTxAndRevoke(tx, updatePassword)
+	return err
+}
+
+// EditWithTxAndRevoke locks the target users row, applies admin user edits, and
+// revokes all PATs + legacy access_token + increments auth_version on password
+// reset (D4-A) or group change.
+func (user *User) EditWithTxAndRevoke(tx *gorm.DB, updatePassword bool) (int64, error) {
 	var err error
 	if updatePassword {
 		user.Password, err = common.HashAccountPassword(user.Password)
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 
@@ -888,20 +907,34 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 	}
 
 	current := User{}
-	if err = tx.First(&current, user.Id).Error; err != nil {
-		return err
+	if err = lockForUpdate(tx).First(&current, user.Id).Error; err != nil {
+		return 0, err
 	}
-	authChanged := (updatePassword && current.Password != newUser.Password) || current.Group != newUser.Group
-	if authChanged {
+	passwordChanged := updatePassword && current.Password != newUser.Password
+	groupChanged := current.Group != newUser.Group
+	var revokedPATs int64
+	if passwordChanged || groupChanged {
+		if passwordChanged {
+			updates["access_token"] = nil
+			if tx.Migrator().HasTable(&UserAccessToken{}) {
+				revokedPATs, err = DeleteUserAccessTokensWithTx(tx, user.Id)
+				if err != nil {
+					return 0, err
+				}
+			}
+		}
 		newUser.AuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if err = tx.Model(&current).Updates(updates).Error; err != nil {
-		return err
+		return 0, err
 	}
-	return tx.First(user, user.Id).Error
+	if err = tx.First(user, user.Id).Error; err != nil {
+		return 0, err
+	}
+	return revokedPATs, nil
 }
 
 func (user *User) ClearBinding(bindingType string) error {
@@ -980,6 +1013,9 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 		if err != nil {
 			return err
 		}
+		if err := DeleteGroupManagerScopesByUserID(tx, user.Id); err != nil {
+			return err
+		}
 		return tx.Delete(user).Error
 	}); err != nil {
 		return 0, err
@@ -1014,6 +1050,9 @@ func (user *User) HardDelete() (int64, error) {
 			if err := tx.Unscoped().Select("id", commonKeyCol).Where("user_id = ?", user.Id).Find(&tokens).Error; err != nil {
 				return err
 			}
+		}
+		if err := DeleteGroupManagerScopesByUserID(tx, user.Id); err != nil {
+			return err
 		}
 		if err := deleteUserAuthenticationData(tx, user.Id); err != nil {
 			return err

@@ -37,11 +37,22 @@ func ModelRequestRateLimitGroup2JSONString() string {
 }
 
 func UpdateModelRequestRateLimitGroupByJSONString(jsonStr string) error {
-	ModelRequestRateLimitMutex.RLock()
-	defer ModelRequestRateLimitMutex.RUnlock()
+	ModelRequestRateLimitMutex.Lock()
+	defer ModelRequestRateLimitMutex.Unlock()
 
 	ModelRequestRateLimitGroup = make(map[string][2]int)
 	return common.Unmarshal([]byte(jsonStr), &ModelRequestRateLimitGroup)
+}
+
+func ReplaceModelRequestRateLimitGroup(next map[string][2]int) {
+	ModelRequestRateLimitMutex.Lock()
+	defer ModelRequestRateLimitMutex.Unlock()
+
+	copied := make(map[string][2]int, len(next))
+	for k, v := range next {
+		copied[k] = v
+	}
+	ModelRequestRateLimitGroup = copied
 }
 
 func GetGroupRateLimit(group string) (totalCount, successCount int, found bool) {

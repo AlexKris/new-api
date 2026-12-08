@@ -350,3 +350,183 @@ describe('responses websocket quick option', () => {
     }
   )
 })
+
+describe('data masking tri-state policy serialization', () => {
+  test.each([
+    {
+      setting: {},
+      expectedPolicy: 'unset',
+      expectPolicyInCreate: undefined,
+      expectEnabledInCreate: undefined,
+    },
+    {
+      setting: { data_masking_enabled: false },
+      expectedPolicy: 'unset',
+      expectPolicyInCreate: undefined,
+      expectEnabledInCreate: undefined,
+    },
+    {
+      setting: { data_masking_enabled: true },
+      expectedPolicy: 'required',
+      expectPolicyInCreate: 'required',
+      expectEnabledInCreate: true,
+    },
+    {
+      setting: { data_masking_policy: 'trusted_plaintext' },
+      expectedPolicy: 'trusted_plaintext',
+      expectPolicyInCreate: 'trusted_plaintext',
+      expectEnabledInCreate: false,
+    },
+  ])(
+    'maps $setting to $expectedPolicy and round-trips through create, update and reload',
+    ({
+      setting,
+      expectedPolicy,
+      expectPolicyInCreate,
+      expectEnabledInCreate,
+    }) => {
+      const channel = channelSchema.parse({
+        id: 82,
+        name: 'sub2api-pro5',
+        type: CHANNEL_TYPE_SUB2API,
+        key: '',
+        status: 1,
+        created_time: 0,
+        test_time: 0,
+        response_time: 0,
+        balance_updated_time: 0,
+        setting: JSON.stringify(setting),
+      })
+      const values = transformChannelToFormDefaults(channel)
+      expect(values.data_masking_policy).toBe(expectedPolicy)
+
+      const payloads = [
+        transformFormDataToCreatePayload(values).channel,
+        transformFormDataToUpdatePayload(values, channel.id),
+      ]
+      for (const payload of payloads) {
+        const parsed = JSON.parse(payload.setting ?? '{}')
+        expect(parsed.data_masking_policy).toBe(expectPolicyInCreate)
+        expect(parsed.data_masking_enabled).toBe(expectEnabledInCreate)
+        expect(
+          transformChannelToFormDefaults({ ...channel, ...payload })
+            .data_masking_policy
+        ).toBe(expectedPolicy)
+      }
+    }
+  )
+
+  test('omits data masking policy fields when includeDataMaskingPolicy is false and emits explicit unset on root reset', () => {
+    const channel = channelSchema.parse({
+      id: 83,
+      name: 'trusted-cn',
+      type: CHANNEL_TYPE_SUB2API,
+      key: '',
+      status: 1,
+      created_time: 0,
+      test_time: 0,
+      response_time: 0,
+      balance_updated_time: 0,
+      setting: JSON.stringify({ data_masking_policy: 'trusted_plaintext' }),
+    })
+    const values = transformChannelToFormDefaults(channel)
+    const nonRootUpdate = transformFormDataToUpdatePayload(values, channel.id, {
+      includeDataMaskingPolicy: false,
+    })
+    const nonRootParsed = JSON.parse(nonRootUpdate.setting ?? '{}')
+    expect(Object.hasOwn(nonRootParsed, 'data_masking_policy')).toBe(false)
+    expect(Object.hasOwn(nonRootParsed, 'data_masking_enabled')).toBe(false)
+
+    const rootReset = transformFormDataToUpdatePayload(
+      { ...values, data_masking_policy: 'unset' },
+      channel.id,
+      {
+        includeDataMaskingPolicy: true,
+        explicitUnsetDataMaskingPolicy: true,
+      }
+    )
+    const rootResetParsed = JSON.parse(rootReset.setting ?? '{}')
+    expect(rootResetParsed.data_masking_policy).toBe('unset')
+    expect(rootResetParsed.data_masking_enabled).toBe(false)
+  })
+})
+
+describe('bill by mapped model quick option', () => {
+  const MAPPED_BILLING_SWITCH = { name: 'Bill by mapped model' }
+
+  test.each([true, false, undefined])(
+    'preserves bill_by_mapped_model=%s through create, update and reload while omitting default false',
+    (enabled) => {
+      const channel = channelSchema.parse({
+        id: 92,
+        name: 'sub2api-pro100-out',
+        type: CHANNEL_TYPE_SUB2API,
+        key: '',
+        status: 1,
+        created_time: 0,
+        test_time: 0,
+        response_time: 0,
+        balance_updated_time: 0,
+        setting: JSON.stringify(
+          enabled === undefined ? {} : { bill_by_mapped_model: enabled }
+        ),
+      })
+      const values = transformChannelToFormDefaults(channel)
+      const payloads = [
+        transformFormDataToCreatePayload(values).channel,
+        transformFormDataToUpdatePayload(values, channel.id),
+      ]
+      for (const payload of payloads) {
+        const parsed = JSON.parse(payload.setting ?? '{}')
+        if (enabled === true) {
+          expect(parsed.bill_by_mapped_model).toBe(true)
+        } else {
+          expect(Object.hasOwn(parsed, 'bill_by_mapped_model')).toBe(false)
+        }
+        expect(
+          transformChannelToFormDefaults({ ...channel, ...payload })
+            .bill_by_mapped_model
+        ).toBe(enabled === true)
+      }
+    }
+  )
+
+  test('toggles on for regular channels, disables under body passthrough, and hides for task plugin channels', async () => {
+    const user = userEvent.setup()
+    const saved: ChannelFormValues[] = []
+    const { unmount } = render(
+      <QuickOptionsHarness
+        channelType={CHANNEL_TYPE_SUB2API}
+        confirm={() => Promise.resolve(true)}
+        onSave={(values) => saved.push(values)}
+      />
+    )
+    const toggle = screen.getByRole('switch', MAPPED_BILLING_SWITCH)
+    expect(toggle).not.toBeChecked()
+    await user.click(toggle)
+    expect(toggle).toBeChecked()
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(saved).toHaveLength(1))
+    expect(saved[0].bill_by_mapped_model).toBe(true)
+
+    await user.click(screen.getByRole('switch', BODY_SWITCH))
+    await waitFor(() =>
+      expect(screen.getByRole('switch', BODY_SWITCH)).toBeChecked()
+    )
+    expect(toggle).toHaveAttribute('aria-disabled', 'true')
+    expect(
+      screen.getByText('Inactive while Pass Through Body is enabled')
+    ).toBeVisible()
+    unmount()
+
+    render(
+      <QuickOptionsHarness
+        channelType={CHANNEL_TYPE_TASK_PLUGIN}
+        confirm={() => Promise.resolve(true)}
+      />
+    )
+    expect(
+      screen.queryByRole('switch', MAPPED_BILLING_SWITCH)
+    ).not.toBeInTheDocument()
+  })
+})

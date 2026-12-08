@@ -31,7 +31,8 @@ import {
   MODEL_FETCHABLE_TYPES,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
 } from '../constants'
-import type { Channel } from '../types'
+import type { Channel, ChannelDataMaskingPolicy } from '../types'
+import { resolveChannelDataMaskingPolicy } from './channel-utils'
 import {
   CHANNEL_TYPE_ADVANCED_CUSTOM,
   advancedCustomConfigUsesRelativeUpstreamPath,
@@ -272,6 +273,10 @@ export const channelFormSchema = z
     tls_insecure_skip_verify: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
+    data_masking_policy: z
+      .enum(['unset', 'required', 'trusted_plaintext'])
+      .optional(),
+    bill_by_mapped_model: z.boolean().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
     // Type-specific settings (stored in settings JSON)
@@ -466,6 +471,8 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   tls_insecure_skip_verify: false,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
+  data_masking_policy: 'unset',
+  bill_by_mapped_model: false,
   system_prompt: '',
   system_prompt_override: false,
   // Type-specific settings
@@ -513,6 +520,8 @@ export function transformChannelToFormDefaults(
     tls_insecure_skip_verify: false,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
+    data_masking_policy: 'unset' as ChannelDataMaskingPolicy,
+    bill_by_mapped_model: false,
     system_prompt: '',
     system_prompt_override: false,
   }
@@ -536,6 +545,8 @@ export function transformChannelToFormDefaults(
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
+        data_masking_policy: resolveChannelDataMaskingPolicy(parsed),
+        bill_by_mapped_model: parsed.bill_by_mapped_model === true,
         system_prompt: parsed.system_prompt || '',
         system_prompt_override: parsed.system_prompt_override || false,
       }
@@ -656,7 +667,13 @@ export function transformChannelToFormDefaults(
 /**
  * Build the setting JSON string from form extra settings
  */
-export function buildSettingJSON(formData: ChannelFormValues): string {
+export function buildSettingJSON(
+  formData: ChannelFormValues,
+  options?: {
+    includeDataMaskingPolicy?: boolean
+    explicitUnsetDataMaskingPolicy?: boolean
+  }
+): string {
   const settingObj: Record<string, unknown> = {
     task_plugin_key:
       formData.type === CHANNEL_TYPE_TASK_PLUGIN
@@ -692,6 +709,27 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
   }
   if (formData.tls_insecure_skip_verify === true) {
     settingObj.tls_insecure_skip_verify = true
+  }
+  const includeDataMaskingPolicy = options?.includeDataMaskingPolicy ?? true
+  if (includeDataMaskingPolicy && formData.type !== CHANNEL_TYPE_TASK_PLUGIN) {
+    const policy: ChannelDataMaskingPolicy =
+      formData.data_masking_policy ?? 'unset'
+    if (policy === 'required') {
+      settingObj.data_masking_policy = 'required'
+      settingObj.data_masking_enabled = true
+    } else if (policy === 'trusted_plaintext') {
+      settingObj.data_masking_policy = 'trusted_plaintext'
+      settingObj.data_masking_enabled = false
+    } else if (options?.explicitUnsetDataMaskingPolicy) {
+      settingObj.data_masking_policy = 'unset'
+      settingObj.data_masking_enabled = false
+    }
+  }
+  if (
+    formData.type !== CHANNEL_TYPE_TASK_PLUGIN &&
+    formData.bill_by_mapped_model === true
+  ) {
+    settingObj.bill_by_mapped_model = true
   }
 
   return JSON.stringify(settingObj)
@@ -859,7 +897,10 @@ function normalizeBaseUrl(value: string | undefined): string {
 /**
  * Transform form data to API payload for creating channel
  */
-export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
+export function transformFormDataToCreatePayload(
+  formData: ChannelFormValues,
+  options?: { includeDataMaskingPolicy?: boolean }
+): {
   mode: 'single' | 'batch' | 'multi_to_single'
   multi_key_mode?: 'random' | 'polling'
   batch_add_set_key_prefix_2_name?: boolean
@@ -884,7 +925,7 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
     status_code_mapping: formData.status_code_mapping || null,
     tag: formData.tag || null,
     remark: formData.remark || '',
-    setting: buildSettingJSON(formData),
+    setting: buildSettingJSON(formData, options),
     param_override: formData.param_override || null,
     header_override: formData.header_override || null,
     settings: buildSettingsJSON(formData),
@@ -913,7 +954,11 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
  */
 export function transformFormDataToUpdatePayload(
   formData: ChannelFormValues,
-  channelId: number
+  channelId: number,
+  options?: {
+    includeDataMaskingPolicy?: boolean
+    explicitUnsetDataMaskingPolicy?: boolean
+  }
 ): Partial<Channel> {
   const payload: Partial<Channel> = {
     id: channelId,
@@ -931,7 +976,7 @@ export function transformFormDataToUpdatePayload(
     status_code_mapping: formData.status_code_mapping || null,
     tag: formData.tag || null,
     remark: formData.remark || '',
-    setting: buildSettingJSON(formData),
+    setting: buildSettingJSON(formData, options),
     param_override: formData.param_override || null,
     header_override: formData.header_override || null,
     settings: buildSettingsJSON(formData),

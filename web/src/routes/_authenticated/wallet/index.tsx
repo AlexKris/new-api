@@ -16,16 +16,28 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, redirect } from '@tanstack/react-router'
 import { z } from 'zod'
 
 import { Wallet } from '@/features/wallet'
+import { useAuthStore } from '@/stores/auth-store'
 
 const walletSearchSchema = z.object({
   show_history: z.boolean().optional(),
 })
 
 export const Route = createFileRoute('/_authenticated/wallet/')({
+  beforeLoad: () => {
+    if (
+      useAuthStore.getState().auth.user?.permissions?.managed_group_usage ===
+      true
+    ) {
+      throw redirect({
+        to: '/dashboard/$section',
+        params: { section: 'managed-groups' },
+      })
+    }
+  },
   component: RouteComponent,
   validateSearch: walletSearchSchema,
 })

@@ -1,6 +1,34 @@
 package controller
 
-import "github.com/QuantumNous/new-api/model"
+import (
+	"net/http"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/gin-gonic/gin"
+)
+
+func requireChannelSensitiveWrite(c *gin.Context) bool {
+	if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+		return false
+	}
+	return requireChannelAccessTokenPermission(c, authz.ChannelSensitiveWrite)
+}
+
+func requireChannelAccessTokenPermission(c *gin.Context, perm authz.Permission) bool {
+	if c == nil || !c.GetBool("use_access_token") || c.GetBool("access_token_legacy") {
+		return true
+	}
+	requiredScope := service.AccessTokenScopeOf(perm)
+	if service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), requiredScope) {
+		return true
+	}
+	common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("The access token lacks the required permission: {{scope}}", map[string]any{"scope": requiredScope}), gin.H{"code": "ACCESS_TOKEN_SCOPE_DENIED"})
+	return false
+}
 
 func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, requestData map[string]any) bool {
 	if _, ok := requestData["type"]; ok && channel.Type != origin.Type {

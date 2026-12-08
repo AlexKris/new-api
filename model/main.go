@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/url"
@@ -19,13 +20,13 @@ import (
 	"gorm.io/gorm"
 )
 
-var commonGroupCol string
-var commonKeyCol string
-var commonTrueVal string
-var commonFalseVal string
+var commonGroupCol = "`group`"
+var commonKeyCol = "`key`"
+var commonTrueVal = "1"
+var commonFalseVal = "0"
 
-var logKeyCol string
-var logGroupCol string
+var logKeyCol = "`key`"
+var logGroupCol = "`group`"
 
 // jsonScanBytes 归一化 json 列的驱动返回值:不同驱动/协议模式下同一列可能
 // 以 []byte 或 string 返回,静默丢弃 string 会导致字段被清零而不报错。
@@ -218,6 +219,9 @@ func InitDB() (err error) {
 			if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
 				common.SysError(common.LogText("initialize legacy access token deadline: %s", err.Error()))
 			}
+			if err := EnsureQuotaBreakdownCollectionStartedAt(common.GetTimestamp()); err != nil {
+				common.SysError(common.LogText("initialize quota breakdown collection start: %s", err.Error()))
+			}
 			return nil
 		}
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
@@ -238,7 +242,19 @@ func InitLogDB() (err error) {
 		common.SetLogDatabaseType(common.MainDatabaseType())
 		initCol()
 		if common.IsMasterNode {
-			return MigrateAuditLogs()
+			if err := MigrateAuditLogs(); err != nil {
+				return err
+			}
+			if err := MigrateDataMaskingStats(LOG_DB); err != nil {
+				return err
+			}
+			if idxErr := ensureLogDataMaskingIndex(LOG_DB); idxErr != nil {
+				common.SysError(common.LogText("failed to ensure logs data masking index (startup continues): %s", idxErr.Error()))
+			}
+			if _, _, err := CleanupGroupManagerDisallowedTokens(); err != nil {
+				return fmt.Errorf("cleanup group manager disallowed tokens: %w", err)
+			}
+			return nil
 		}
 		return
 	}
@@ -268,8 +284,13 @@ func InitLogDB() (err error) {
 			return nil
 		}
 		common.SysLog(common.LogText("database migration started"))
-		err = migrateLOGDB()
-		return err
+		if err = migrateLOGDB(); err != nil {
+			return err
+		}
+		if _, _, err = CleanupGroupManagerDisallowedTokens(); err != nil {
+			return fmt.Errorf("cleanup group manager disallowed tokens: %w", err)
+		}
+		return nil
 	} else {
 		common.FatalLog(err)
 	}
@@ -338,10 +359,20 @@ func migrateDB() error {
 	if err := migrateOptionPrimaryKey(DB); err != nil {
 		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
 	}
+	if err := migrateChannelGroupToVarchar255(); err != nil {
+		return err
+	}
+	channelMigrationModel := channelAutoMigrationModel()
+	groupManagerScopeMigrationModel := groupManagerScopeAutoMigrationModel()
+	channelGroupMigrationModel := channelGroupAutoMigrationModel()
 
 	err := DB.AutoMigrate(
-		&Channel{},
+		&ServiceGroup{},
+		channelGroupMigrationModel,
+		&GroupAlias{},
+		channelMigrationModel,
 		&Token{},
+		groupManagerScopeMigrationModel,
 		&User{},
 		&UserSession{},
 		&AuthFlow{},
@@ -355,6 +386,7 @@ func migrateDB() error {
 		&Midjourney{},
 		&TopUp{},
 		&QuotaData{},
+		&QuotaDataFlushBatch{},
 		&Task{},
 		&TaskPlugin{},
 		&Model{},
@@ -375,9 +407,24 @@ func migrateDB() error {
 		&SystemTaskLock{},
 		&CasbinRule{},
 		&AuthzRole{},
+		&RelayCallArchive{},
 		&UserAccessToken{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := ensureGroupManagerScopeIndexes(); err != nil {
+		return err
+	}
+	if err := ensureChannelGroupIndexes(); err != nil {
+		return err
+	}
+	if os.Getenv("LOG_SQL_DSN") == "" {
+		if idxErr := ensureLogDataMaskingIndex(DB); idxErr != nil {
+			common.SysError(common.LogText("failed to ensure logs data masking index (startup continues): %s", idxErr.Error()))
+		}
+	}
+	if err := migrateChannelGroupToVarchar255(); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
@@ -385,6 +432,9 @@ func migrateDB() error {
 	}
 	if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
 		return fmt.Errorf("initialize legacy access token deadline: %w", err)
+	}
+	if err := EnsureQuotaBreakdownCollectionStartedAt(common.GetTimestamp()); err != nil {
+		return fmt.Errorf("initialize quota breakdown collection start: %w", err)
 	}
 	if err := InitializeExternalIdentityClaims(); err != nil {
 		return err
@@ -401,19 +451,151 @@ func migrateDB() error {
 	return nil
 }
 
+const (
+	logDataMaskingIndexName       = "idx_logs_data_masking_hit"
+	legacyLogDataMaskingIndexName = "idx_logs_data_masking_state"
+)
+
 func migrateLOGDB() error {
 	if err := MigrateAuditLogs(); err != nil {
+		return err
+	}
+	if err := MigrateDataMaskingStats(LOG_DB); err != nil {
 		return err
 	}
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
 	}
-	return LOG_DB.AutoMigrate(&Log{})
+	if err := LOG_DB.AutoMigrate(&Log{}); err != nil {
+		return err
+	}
+	if idxErr := ensureLogDataMaskingIndex(LOG_DB); idxErr != nil {
+		common.SysError(common.LogText("failed to ensure logs data masking index (startup continues): %s", idxErr.Error()))
+	}
+	return nil
+}
+
+const pgDataMaskingIndexAdvisoryKey int64 = 794108261
+
+func ensureLogDataMaskingIndex(db *gorm.DB) error {
+	if db == nil || (db == LOG_DB && common.UsingLogDatabase(common.DatabaseTypeClickHouse)) || db.Dialector.Name() == "clickhouse" {
+		return nil
+	}
+	if !db.Migrator().HasTable(&Log{}) {
+		return nil
+	}
+	if db.Dialector.Name() == "postgres" {
+		sqlDB, err := db.DB()
+		if err != nil {
+			return err
+		}
+		ctx := context.Background()
+		conn, err := sqlDB.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = conn.Close() }()
+
+		var locked bool
+		if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, pgDataMaskingIndexAdvisoryKey).Scan(&locked); err != nil {
+			return err
+		}
+		if !locked {
+			common.SysLog(common.LogText("skipping logs data masking index check: another node holds the migration lock"))
+			return nil
+		}
+		defer func() {
+			_, _ = conn.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, pgDataMaskingIndexAdvisoryKey)
+		}()
+
+		_, _ = conn.ExecContext(ctx, `SET lock_timeout = '5s'`)
+		defer func() {
+			_, _ = conn.ExecContext(ctx, `RESET lock_timeout`)
+		}()
+
+		var nameConflict bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = $1 AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid = c.oid AND i.indrelid = to_regclass('logs')))`, logDataMaskingIndexName).Scan(&nameConflict); err != nil {
+			return err
+		}
+		if nameConflict {
+			return fmt.Errorf("index name %s already exists on another relation in current schema", logDataMaskingIndexName)
+		}
+
+		var rows []struct {
+			Valid bool
+		}
+		r, err := conn.QueryContext(ctx, `SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass('logs') AND c.relname = $1`, logDataMaskingIndexName)
+		if err != nil {
+			return err
+		}
+		for r.Next() {
+			var valid bool
+			if scanErr := r.Scan(&valid); scanErr != nil {
+				_ = r.Close()
+				return scanErr
+			}
+			rows = append(rows, struct{ Valid bool }{Valid: valid})
+		}
+		if closeErr := r.Close(); closeErr != nil {
+			return closeErr
+		}
+
+		needCreate := true
+		if len(rows) > 0 {
+			if rows[0].Valid {
+				needCreate = false
+			} else {
+				if _, err := conn.ExecContext(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+logDataMaskingIndexName); err != nil {
+					return err
+				}
+			}
+		}
+		if needCreate {
+			common.SysLog(common.LogText("creating logs data masking partial index concurrently"))
+			if _, err := conn.ExecContext(ctx, `CREATE INDEX CONCURRENTLY IF NOT EXISTS `+logDataMaskingIndexName+` ON "logs" ("created_at" DESC, "id" DESC) WHERE "data_masking_state" >= 2`); err != nil {
+				return err
+			}
+		}
+		var newIndexValid bool
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(bool_and(i.indisvalid) AND count(*) > 0, false) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass('logs') AND c.relname = $1`, logDataMaskingIndexName).Scan(&newIndexValid); err != nil {
+			return err
+		}
+		if newIndexValid {
+			var hasLegacy bool
+			if err := conn.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = to_regclass('logs') AND c.relname = $1)`, legacyLogDataMaskingIndexName).Scan(&hasLegacy); err == nil && hasLegacy {
+				if _, err := conn.ExecContext(ctx, `DROP INDEX CONCURRENTLY IF EXISTS `+legacyLogDataMaskingIndexName); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if !db.Migrator().HasIndex(&Log{}, logDataMaskingIndexName) {
+		switch db.Dialector.Name() {
+		case "sqlite":
+			if err := db.Exec("CREATE INDEX IF NOT EXISTS " + logDataMaskingIndexName + " ON `logs` (`created_at` DESC, `id` DESC) WHERE `data_masking_state` >= 2").Error; err != nil {
+				return err
+			}
+		case "mysql":
+			if err := db.Exec("CREATE INDEX " + logDataMaskingIndexName + " ON `logs` (`data_masking_state`, `created_at`, `id`)").Error; err != nil {
+				return err
+			}
+		}
+	}
+	if db.Migrator().HasIndex(&Log{}, legacyLogDataMaskingIndexName) {
+		if err := db.Migrator().DropIndex(&Log{}, legacyLogDataMaskingIndexName); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func migrateClickHouseLogDB() error {
 	ttlDays := clickHouseLogTTLDays()
 	if err := LOG_DB.Exec(clickHouseLogCreateTableSQL(ttlDays)).Error; err != nil {
+		return err
+	}
+	if err := LOG_DB.Exec("ALTER TABLE logs ADD COLUMN IF NOT EXISTS data_masking_state Nullable(Int16)").Error; err != nil {
 		return err
 	}
 	return syncClickHouseLogTTL(ttlDays)
@@ -464,6 +646,7 @@ CREATE TABLE IF NOT EXISTS logs (
 	ip String DEFAULT '',
 	request_id String DEFAULT '',
 	upstream_request_id String DEFAULT '',
+	data_masking_state Nullable(Int16),
 	other String DEFAULT ''
 )
 ENGINE = MergeTree()
@@ -581,6 +764,127 @@ PRIMARY KEY (` + "`id`" + `)
 			return err
 		}
 	}
+	return nil
+}
+
+type channelGroupMigrationColumn struct {
+	Group string `gorm:"column:group;type:varchar(255);default:'default'"`
+}
+
+func (channelGroupMigrationColumn) TableName() string {
+	return "channels"
+}
+
+type existingChannelMigration struct {
+	Channel `gorm:"embedded"`
+	Group   string `gorm:"-:migration"`
+}
+
+func (existingChannelMigration) TableName() string {
+	return "channels"
+}
+
+func channelAutoMigrationModel() any {
+	if DB.Migrator().HasTable(&Channel{}) {
+		return &existingChannelMigration{}
+	}
+	return &Channel{}
+}
+
+// existingGroupManagerScopeMigration avoids a glebarez/sqlite migration bug:
+// members of a composite unique index are reported as individually unique,
+// causing GORM to rebuild the table on every startup. New tables still use the
+// canonical model; existing tables skip only the two affected columns while
+// their indexes are verified separately below.
+type existingGroupManagerScopeMigration struct {
+	GroupManagerScope `gorm:"embedded"`
+	UserId            int    `gorm:"-:migration"`
+	GroupName         string `gorm:"-:migration"`
+}
+
+func (existingGroupManagerScopeMigration) TableName() string {
+	return "group_manager_scopes"
+}
+
+func groupManagerScopeAutoMigrationModel() any {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) && DB.Migrator().HasTable(&GroupManagerScope{}) {
+		return &existingGroupManagerScopeMigration{}
+	}
+	return &GroupManagerScope{}
+}
+
+func ensureGroupManagerScopeIndexes() error {
+	for _, indexName := range []string{"idx_group_manager_scope", "idx_group_manager_scope_group_name"} {
+		if DB.Migrator().HasIndex(&GroupManagerScope{}, indexName) {
+			continue
+		}
+		if err := DB.Migrator().CreateIndex(&GroupManagerScope{}, indexName); err != nil {
+			return fmt.Errorf("create group manager scope index %s: %w", indexName, err)
+		}
+	}
+	return nil
+}
+
+// migrateChannelGroupToVarchar255 creates or widens channels.group because it
+// stores a comma-separated group list. Existing channel tables use a migration
+// model that excludes only this field so a text or wider column is not narrowed.
+func migrateChannelGroupToVarchar255() error {
+	if !DB.Migrator().HasTable("channels") {
+		return nil
+	}
+	if !DB.Migrator().HasColumn(&channelGroupMigrationColumn{}, "Group") {
+		if err := DB.Migrator().AddColumn(&channelGroupMigrationColumn{}, "Group"); err != nil {
+			return fmt.Errorf("add channels.group as varchar(255): %w", err)
+		}
+		common.SysLog("Successfully added channels.group as varchar(255)")
+		return nil
+	}
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		return nil
+	}
+
+	type columnMetadata struct {
+		DataType  string `gorm:"column:data_type"`
+		MaxLength *int64 `gorm:"column:character_maximum_length"`
+	}
+	var metadata columnMetadata
+	var alterSQL string
+	switch {
+	case common.UsingMainDatabase(common.DatabaseTypePostgreSQL):
+		if err := DB.Raw(`SELECT data_type, character_maximum_length FROM information_schema.columns
+			WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?`,
+			"channels", "group").Scan(&metadata).Error; err != nil {
+			return fmt.Errorf("inspect channels.group before migration: %w", err)
+		}
+		if strings.EqualFold(metadata.DataType, "text") || metadata.MaxLength != nil && *metadata.MaxLength >= 255 {
+			return nil
+		}
+		if metadata.MaxLength == nil {
+			return fmt.Errorf("refusing to narrow channels.group with PostgreSQL type %q", metadata.DataType)
+		}
+		alterSQL = `ALTER TABLE channels ALTER COLUMN "group" TYPE varchar(255)`
+	case common.UsingMainDatabase(common.DatabaseTypeMySQL):
+		if err := DB.Raw(`SELECT DATA_TYPE AS data_type, CHARACTER_MAXIMUM_LENGTH AS character_maximum_length
+			FROM information_schema.columns
+			WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`,
+			"channels", "group").Scan(&metadata).Error; err != nil {
+			return fmt.Errorf("inspect channels.group before migration: %w", err)
+		}
+		if metadata.MaxLength != nil && *metadata.MaxLength >= 255 {
+			return nil
+		}
+		if metadata.MaxLength == nil {
+			return fmt.Errorf("refusing to alter channels.group with MySQL type %q", metadata.DataType)
+		}
+		alterSQL = "ALTER TABLE channels MODIFY COLUMN `group` varchar(255) DEFAULT 'default'"
+	default:
+		return nil
+	}
+
+	if err := DB.Exec(alterSQL).Error; err != nil {
+		return fmt.Errorf("widen channels.group to varchar(255): %w", err)
+	}
+	common.SysLog("Successfully migrated channels.group to varchar(255)")
 	return nil
 }
 

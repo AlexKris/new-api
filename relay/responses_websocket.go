@@ -17,6 +17,7 @@ import (
 	appconstant "github.com/QuantumNous/new-api/constant"
 	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/middleware"
 	appmodel "github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
@@ -27,6 +28,8 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/datamask"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -160,8 +163,13 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 				s.sendError(envelope.EventID, streamID, newResponsesWSInvalidRequestError(fmt.Errorf("unsupported websocket event %q", eventType)))
 				continue
 			}
+			sanitizedCancel, cancelErr := sanitizeResponsesWSCancelEvent(message)
+			if cancelErr != nil {
+				s.sendError("", streamID, newResponsesWSInvalidRequestError(cancelErr))
+				continue
+			}
 			select {
-			case state.controls <- responsesWSControl{body: message, eventID: envelope.EventID, streamID: streamID}:
+			case state.controls <- responsesWSControl{body: sanitizedCancel, eventID: envelope.EventID, streamID: streamID}:
 			case <-state.done:
 			case <-s.ctx.Done():
 				return nil
@@ -218,9 +226,13 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		s.stateMu.Unlock()
 		s.clientWriteMu.Unlock()
 	}()
+	initialBody := message
+	if parseErr == nil && len(create.Body) > 0 {
+		initialBody = create.Body
+	}
 	request := s.request.Clone(s.ctx)
-	request.Body = io.NopCloser(bytes.NewReader(message))
-	request.ContentLength = int64(len(message))
+	request.Body = io.NopCloser(bytes.NewReader(initialBody))
+	request.ContentLength = int64(len(initialBody))
 	request.Header.Set("Content-Type", "application/json")
 	apiErr = s.runner(request, requestID, func(c *gin.Context) *types.NewAPIError {
 		if parseErr != nil {
@@ -271,6 +283,28 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	common.SetContextKey(c, appconstant.ContextKeyOriginalModel, modelName)
 	common.SetContextKey(c, appconstant.ContextKeyRequestStartTime, time.Now())
 	service.GetChannelConstraints(c).AddFilter(appdto.ChannelFilter{Kind: appdto.FilterRequestPath, RequestPath: c.Request.URL.Path})
+	service.GetChannelConstraints(c).AddFilter(appdto.ChannelFilter{Kind: appdto.FilterResponsesWebSocket})
+
+	// Re-evaluate authoritative data masking decision on every response.create
+	// frame (including reused WS connections) before channel selection or dial.
+	service.ClearDataMaskingDecision(c)
+	usingGroup := common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup)
+	if s.lockedChannelID != 0 {
+		// Pin the locked channel temporarily to prove its authoritative policy
+		// before reusing the existing upstream connection.
+		service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{
+			ChannelId: s.lockedChannelID,
+			Source:    appdto.PinSourceOriginTask,
+			Rank:      appdto.PinRankOriginTask,
+			RetryMode: appdto.PinRetrySameChannel,
+		})
+	}
+	if _, dmErr := service.ResolveAndLockDataMaskingDecision(c, modelName, usingGroup, c.Request.URL.Path); dmErr != nil {
+		if dmErr.StatusCode >= http.StatusInternalServerError {
+			state.closeCode = websocket.CloseInternalServerErr
+		}
+		return dmErr
+	}
 
 	if s.lockedChannelID != 0 {
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
@@ -280,6 +314,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		info.IsStream = true
 		common.SetContextKey(c, appconstant.ContextKeyIsStream, true)
 		if apiErr = PrepareRequestBilling(c, info); apiErr != nil {
+			if apiErr.StatusCode >= http.StatusInternalServerError {
+				state.closeCode = websocket.CloseInternalServerErr
+			}
 			return apiErr
 		}
 		billingPrepared = true
@@ -287,6 +324,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		payload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
 		if apiErr != nil {
 			return apiErr
+		}
+		if dmVerErr := relaychannel.VerifyOutboundDataMaskingBytes(c, info, payload); dmVerErr != nil {
+			if dmVerErr.StatusCode >= http.StatusInternalServerError {
+				state.closeCode = websocket.CloseInternalServerErr
+			}
+			return dmVerErr
 		}
 		if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
 			state.closeCode = websocket.CloseInternalServerErr
@@ -306,12 +349,21 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				info.IsStream = true
 				common.SetContextKey(c, appconstant.ContextKeyIsStream, true)
 				if apiErr = PrepareRequestBilling(c, info); apiErr != nil {
+					if apiErr.StatusCode >= http.StatusInternalServerError {
+						state.closeCode = websocket.CloseInternalServerErr
+					}
 					return apiErr
 				}
 				billingPrepared = true
 			} else {
 				info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
-				if apiErr = service.PrepareTieredBillingForSelectedGroup(c, info); apiErr != nil {
+				if dmSyncErr := SyncDataMaskingForAttempt(c, info); dmSyncErr != nil {
+					if dmSyncErr.StatusCode >= http.StatusInternalServerError {
+						state.closeCode = websocket.CloseInternalServerErr
+					}
+					return dmSyncErr
+				}
+				if apiErr = SyncRequestBillingForAttempt(c, info); apiErr != nil {
 					return apiErr
 				}
 			}
@@ -321,6 +373,14 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			payload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
 			if apiErr != nil {
 				return apiErr
+			}
+			// Run final outbound verification STRICTLY BEFORE DoWssRequest so
+			// rejected frames trigger ZERO upstream WebSocket dials.
+			if dmVerErr := relaychannel.VerifyOutboundDataMaskingBytes(c, info, payload); dmVerErr != nil {
+				if dmVerErr.StatusCode >= http.StatusInternalServerError {
+					state.closeCode = websocket.CloseInternalServerErr
+				}
+				return dmVerErr
 			}
 			adaptor := GetAdaptor(info.ApiType)
 			adaptor.Init(info)
@@ -346,7 +406,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			}
 			s.lockedModel, s.lockedChannelID, s.lockedGroup = modelName, channel.Id, info.UsingGroup
 			s.lockedKey, s.lockedKeyIndex = info.ApiKey, info.ChannelMultiKeyIndex
-			s.lockedRoute, _ = channel.GetOtherSettings().AdvancedCustom.MatchPathForModel(c.Request.URL.Path, modelName)
+			if otherSettings, otherErr := channel.ParseOtherSettings(); otherErr == nil {
+				s.lockedRoute, _ = otherSettings.AdvancedCustom.MatchPathForModel(c.Request.URL.Path, modelName)
+			}
 			s.lockedContext = make(map[appconstant.ContextKey]any)
 			for _, key := range []appconstant.ContextKey{
 				appconstant.ContextKeyChannelId, appconstant.ContextKeyChannelName, appconstant.ContextKeyChannelType,
@@ -470,6 +532,28 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					}
 				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+				if incoming.kind == websocket.TextMessage || incoming.kind == websocket.BinaryMessage {
+					if unmask, ok := common.GetContextKeyType[*datamask.ResponseUnmaskSession](c, appconstant.ContextKeyDataMaskingUnmask); ok && unmask != nil {
+						patched, _, preData := unmask.UnmaskStreamEventJSON(incoming.body)
+						if preData != "" {
+							for line := range strings.SplitSeq(preData, "\n") {
+								if line == "" {
+									continue
+								}
+								if err := s.writeClient(incoming.kind, []byte(line)); err != nil {
+									s.shutdown(websocket.CloseInternalServerErr, "")
+								}
+							}
+						}
+						incoming.body = patched
+						switch event.Type {
+						case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
+							if unresolved := unmask.TakeUnresolvedCount(); unresolved > 0 {
+								logger.LogWarn(c, common.LogText("data masking websocket response left %d placeholder(s) unresolved", unresolved))
+							}
+						}
+					}
+				}
 			}
 			switch event.Type {
 			case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
@@ -551,8 +635,19 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 	// The channel type is not rechecked: a locked channel keeps its type, and
 	// the FilterResponsesWebSocket rules were applied when it was selected.
 	channel, err := appmodel.CacheGetChannel(s.lockedChannelID)
-	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled || !channel.GetSetting().ResponsesWebSocketEnabled {
+	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled {
 		return types.NewErrorWithStatusCode(errors.New("Responses WebSocket is disabled for this channel"), types.ErrorCode(appdto.FilterResponsesWebSocket), http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	}
+	channelSetting, settingErr := channel.ParseSetting()
+	if settingErr != nil {
+		return types.NewErrorWithStatusCode(errors.New("selected channel has corrupted configuration"), types.ErrorCode("DATA_MASKING_INTERNAL_ERROR"), http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+	}
+	if !channelSetting.ResponsesWebSocketEnabled {
+		return types.NewErrorWithStatusCode(errors.New("Responses WebSocket is disabled for this channel"), types.ErrorCode(appdto.FilterResponsesWebSocket), http.StatusForbidden, types.ErrOptionWithSkipRetry())
+	}
+	channelOtherSetting, otherErr := channel.ParseOtherSettings()
+	if otherErr != nil {
+		return types.NewErrorWithStatusCode(errors.New("selected channel has corrupted configuration"), types.ErrorCode("DATA_MASKING_INTERNAL_ERROR"), http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
 	}
 	keyEnabled := channel.Key == s.lockedKey
 	if channel.ChannelInfo.IsMultiKey {
@@ -569,14 +664,14 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 		!reflect.DeepEqual(channel.GetHeaderOverride(), s.lockedContext[appconstant.ContextKeyChannelHeaderOverride]) {
 		return types.NewErrorWithStatusCode(errors.New("upstream connection settings changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}
-	if previous, ok := s.lockedContext[appconstant.ContextKeyChannelSetting].(dto.ChannelSettings); ok && previous.Proxy != channel.GetSetting().Proxy {
+	if previous, ok := s.lockedContext[appconstant.ContextKeyChannelSetting].(dto.ChannelSettings); ok && previous.Proxy != channelSetting.Proxy {
 		return types.NewErrorWithStatusCode(errors.New("upstream proxy changed; reconnect required"), types.ErrorCodeAccessDenied, http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}
 	// An advanced custom connection was dialed through the route matched for
 	// this model. Only the fields that shape the upstream handshake force a
 	// reconnect: target path, protocol conversion and credential placement.
 	// Other channel types match the zero route on both sides.
-	route, _ := channel.GetOtherSettings().AdvancedCustom.MatchPathForModel(c.Request.URL.Path, model)
+	route, _ := channelOtherSetting.AdvancedCustom.MatchPathForModel(c.Request.URL.Path, model)
 	if strings.TrimSpace(route.UpstreamPath) != strings.TrimSpace(s.lockedRoute.UpstreamPath) ||
 		route.IsNative() != s.lockedRoute.IsNative() ||
 		!reflect.DeepEqual(route.Auth, s.lockedRoute.Auth) {
@@ -602,8 +697,8 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 	for key, value := range s.lockedContext {
 		c.Set(string(key), value)
 	}
-	common.SetContextKey(c, appconstant.ContextKeyChannelSetting, channel.GetSetting())
-	common.SetContextKey(c, appconstant.ContextKeyChannelOtherSetting, channel.GetOtherSettings())
+	common.SetContextKey(c, appconstant.ContextKeyChannelSetting, channelSetting)
+	common.SetContextKey(c, appconstant.ContextKeyChannelOtherSetting, channelOtherSetting)
 	common.SetContextKey(c, appconstant.ContextKeyChannelParamOverride, channel.GetParamOverride())
 	common.SetContextKey(c, appconstant.ContextKeyChannelModelMapping, channel.GetModelMapping())
 	common.SetContextKey(c, appconstant.ContextKeyChannelStatusCodeMapping, channel.GetStatusCodeMapping())
@@ -903,6 +998,98 @@ func buildResponsesWSErrorPayload(eventID, streamID string, apiErr *types.NewAPI
 		StreamID: streamID,
 		Error:    &openaiErr,
 	})
+}
+
+type responsesWSCancelEvent struct {
+	Type       string `json:"type"`
+	EventID    string `json:"event_id,omitempty"`
+	ResponseID string `json:"response_id,omitempty"`
+	StreamID   string `json:"stream_id,omitempty"`
+}
+
+func isSafeResponsesControlID(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		isAlphaNum := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateResponsesControlIDValue(key, val string) error {
+	if !isSafeResponsesControlID(val) {
+		return fmt.Errorf("invalid %q control identifier in response.cancel", key)
+	}
+	policy := appmodel.CurrentRequestPolicy()
+	if policy.DataMasking.Mode == operation_setting.DataMaskingModeReplace {
+		allCats := datamask.Categories()
+		opts := datamask.Options{
+			Categories:         allCats,
+			ReplaceCategories:  allCats,
+			CompiledDictionary: policy.DataMaskingMatcher,
+		}
+		rep := datamask.Inspect(val, opts)
+		if rep.Truncated || rep.Partial || rep.AmbiguousEmailCount > 0 {
+			return fmt.Errorf("disallowed %q control value in response.cancel", key)
+		}
+		for _, count := range rep.Hits {
+			if count > 0 {
+				return fmt.Errorf("disallowed %q control value in response.cancel", key)
+			}
+		}
+	}
+	return nil
+}
+
+// sanitizeResponsesWSCancelEvent enforces v4 §1.3 by rejecting any unexpected
+// fields or invalid/sensitive control identifier values on response.cancel
+// frames and rebuilding a clean JSON payload with only whitelisted protocol
+// control fields.
+func sanitizeResponsesWSCancelEvent(raw []byte) ([]byte, error) {
+	var fields map[string]common.RawMessage
+	if err := common.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return nil, errors.New("invalid response.cancel event")
+	}
+	out := responsesWSCancelEvent{}
+	for key, val := range fields {
+		var strVal string
+		if err := common.Unmarshal(val, &strVal); err != nil {
+			return nil, fmt.Errorf("invalid %q field in response.cancel", key)
+		}
+		switch key {
+		case "type":
+			if strVal != "response.cancel" {
+				return nil, fmt.Errorf("unexpected cancel event type %q", strVal)
+			}
+			out.Type = strVal
+		case "event_id":
+			if err := validateResponsesControlIDValue(key, strVal); err != nil {
+				return nil, err
+			}
+			out.EventID = strVal
+		case "response_id":
+			if err := validateResponsesControlIDValue(key, strVal); err != nil {
+				return nil, err
+			}
+			out.ResponseID = strVal
+		case "stream_id":
+			if err := validateResponsesControlIDValue(key, strVal); err != nil {
+				return nil, err
+			}
+			out.StreamID = strVal
+		default:
+			return nil, fmt.Errorf("unexpected field %q in response.cancel", key)
+		}
+	}
+	if out.Type != "response.cancel" {
+		return nil, errors.New("missing type in response.cancel")
+	}
+	return common.Marshal(&out)
 }
 
 // checkResponsesWSModelAccess applies the token model limit with the same name

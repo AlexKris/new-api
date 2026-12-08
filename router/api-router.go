@@ -74,7 +74,9 @@ func SetApiRouter(router *gin.Engine) {
 
 		userRoute := apiRouter.Group("/user")
 		{
-			userRoute.POST("/auth/refresh", middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.RefreshAuth)
+			userRoute.GET("/:id/managed-groups", middleware.RootAuth(), controller.GetManagedGroups)
+			userRoute.PUT("/:id/managed-groups", middleware.RootAuth(), controller.UpdateManagedGroups)
+			userRoute.POST("/auth/refresh", middleware.SessionCookieOriginGuard(), middleware.AuthRefreshRateLimit(), middleware.DisableCache(), controller.RefreshAuth)
 			userRoute.POST("/auth/logout", middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.AuthLogout)
 			userRoute.POST("/register", middleware.CriticalRateLimit(), anonymousRequestBodyLimit, middleware.TurnstileCheck(), controller.Register)
 			userRoute.GET("/login/encryption-key", middleware.DisableCache(), controller.GetPasswordEncryptionKey)
@@ -88,8 +90,10 @@ func SetApiRouter(router *gin.Engine) {
 			//userRoute.POST("/tokenlog", middleware.CriticalRateLimit(), controller.TokenLog)
 			userRoute.POST("/epay/notify", anonymousRequestBodyLimit, controller.EpayNotify)
 			userRoute.GET("/epay/notify", controller.EpayNotify)
-			userRoute.GET("/groups", controller.GetUserGroups)
-
+			// Keep the retired path from falling through to the authenticated /:id route.
+			userRoute.GET("/groups", func(c *gin.Context) {
+				c.Status(http.StatusNotFound)
+			})
 			selfRoute := userRoute.Group("/")
 			selfRoute.Use(middleware.DisableCache(), middleware.UserAuth())
 			{
@@ -280,11 +284,12 @@ func SetApiRouter(router *gin.Engine) {
 		registerChannelRoutes(apiRouter)
 		registerAuthzRoutes(apiRouter)
 		tokenRoute := apiRouter.Group("/token")
-		tokenRoute.Use(middleware.UserAuth())
+		tokenRoute.Use(middleware.UserAuth(), middleware.TokenManagementAuth())
 		tokenRoute.Use(middleware.TokenOperationAudit())
 		{
 			tokenRoute.GET("/", controller.GetAllTokens)
 			tokenRoute.GET("/search", middleware.SearchRateLimit(), controller.SearchTokens)
+			tokenRoute.GET("/group_counts", controller.GetTokenGroupCounts)
 			tokenRoute.GET("/auto-groups", controller.GetTokenAutoGroups)
 			tokenRoute.GET("/:id", controller.GetToken)
 			tokenRoute.POST("/:id/key", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKey)
@@ -293,6 +298,7 @@ func SetApiRouter(router *gin.Engine) {
 			tokenRoute.DELETE("/:id", controller.DeleteToken)
 			tokenRoute.POST("/batch", controller.DeleteTokenBatch)
 			tokenRoute.POST("/batch/keys", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKeysBatch)
+			tokenRoute.PATCH("/data_masking", controller.UpdateTokenDataMaskingBatch)
 		}
 
 		usageRoute := apiRouter.Group("/usage")
@@ -322,13 +328,15 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute := apiRouter.Group("/log")
 		logRoute.GET("/", middleware.AdminAuth(), controller.GetAllLogs)
 		logRoute.GET("/stat", middleware.AdminAuth(), controller.GetLogsStat)
-		logRoute.GET("/self/stat", middleware.UserAuth(), controller.GetLogsSelfStat)
+		logRoute.GET("/self/stat", middleware.UserAuth(), middleware.RejectGroupManager(), controller.GetLogsSelfStat)
 		logRoute.GET("/channel_affinity_usage_cache", middleware.AdminAuth(), controller.GetChannelAffinityUsageCacheStats)
 		logRoute.GET("/search", middleware.AdminAuth(), controller.SearchAllLogs)
-		logRoute.GET("/self", middleware.UserAuth(), controller.GetUserLogs)
+		logRoute.GET("/archive/:request_id", middleware.AdminAuth(), controller.GetRelayCallArchive)
+		logRoute.GET("/self", middleware.UserAuth(), middleware.RejectGroupManager(), controller.GetUserLogs)
 		logRoute.GET("/export", middleware.AdminAuth(), controller.ExportAllLogs)
-		logRoute.GET("/self/export", middleware.UserAuth(), controller.ExportUserLogs)
-		logRoute.GET("/self/search", middleware.UserAuth(), middleware.SearchRateLimit(), controller.SearchUserLogs)
+		logRoute.GET("/self/export", middleware.UserAuth(), middleware.RejectGroupManager(), controller.ExportUserLogs)
+		logRoute.GET("/self/search", middleware.UserAuth(), middleware.RejectGroupManager(), middleware.SearchRateLimit(), controller.SearchUserLogs)
+		logRoute.GET("/managed-groups", middleware.UserAuth(), middleware.SearchRateLimit(), controller.GetManagedGroupLogs)
 
 		systemTaskRoute := apiRouter.Group("/system-task")
 		systemTaskRoute.Use(middleware.RootAuth())
@@ -348,11 +356,20 @@ func SetApiRouter(router *gin.Engine) {
 		}
 
 		dataRoute := apiRouter.Group("/data")
+		dataRoute.GET("", middleware.AdminAuth(), controller.GetAllQuotaDates)
 		dataRoute.GET("/", middleware.AdminAuth(), controller.GetAllQuotaDates)
 		dataRoute.GET("/users", middleware.AdminAuth(), controller.GetQuotaDatesByUser)
-		dataRoute.GET("/self", middleware.UserAuth(), controller.GetUserQuotaDates)
+		dataRoute.GET("/self", middleware.UserAuth(), middleware.RejectGroupManager(), controller.GetUserQuotaDates)
 		dataRoute.GET("/flow", middleware.AdminAuth(), controller.GetAllFlowQuotaDates)
-		dataRoute.GET("/flow/self", middleware.UserAuth(), controller.GetUserFlowQuotaDates)
+		dataRoute.GET("/flow/self", middleware.UserAuth(), middleware.RejectGroupManager(), controller.GetUserFlowQuotaDates)
+		dataRoute.GET("/managed-groups/token-usage", middleware.UserAuth(), middleware.SearchRateLimit(), controller.GetManagedGroupTokenUsage)
+
+		dataMaskingRoute := apiRouter.Group("/data_masking")
+		dataMaskingRoute.Use(middleware.DisableCache(), middleware.AdminAuth())
+		{
+			dataMaskingRoute.GET("/dashboard", controller.GetDataMaskingDashboard)
+			dataMaskingRoute.GET("/item_logs", controller.GetDataMaskingItemLogs)
+		}
 
 		logRoute.Use(middleware.CORS(), middleware.CriticalRateLimit())
 		{
@@ -362,6 +379,15 @@ func SetApiRouter(router *gin.Engine) {
 		groupRoute.Use(middleware.AdminAuth())
 		{
 			groupRoute.GET("/", controller.GetGroups)
+		}
+		manageGroupRoute := apiRouter.Group("/group/manage")
+		manageGroupRoute.Use(middleware.RootAuth())
+		{
+			manageGroupRoute.GET("", controller.GetManageGroups)
+			manageGroupRoute.POST("", controller.CreateManageGroup)
+			manageGroupRoute.PUT("/auto", controller.UpdateManageAutoGroups)
+			manageGroupRoute.PUT("/:id", controller.UpdateManageGroup)
+			manageGroupRoute.DELETE("/:id", controller.DeleteManageGroup)
 		}
 
 		prefillGroupRoute := apiRouter.Group("/prefill_group")
@@ -374,14 +400,14 @@ func SetApiRouter(router *gin.Engine) {
 		}
 
 		mjRoute := apiRouter.Group("/mj")
-		mjRoute.GET("/self", middleware.UserAuth(), controller.GetUserMidjourney)
+		mjRoute.GET("/self", middleware.UserAuth(), middleware.RejectGroupManager(), controller.GetUserMidjourney)
 		mjRoute.GET("/", middleware.AdminAuth(), controller.GetAllMidjourney)
 
 		taskRoute := apiRouter.Group("/task")
 		{
-			taskRoute.GET("/self", middleware.UserAuth(), controller.GetUserTask)
+			taskRoute.GET("/self", middleware.UserAuth(), middleware.RejectGroupManager(), controller.GetUserTask)
 			taskRoute.GET("", middleware.AdminAuth(), controller.GetAllTask)
-			taskRoute.GET("/:task_id/artifacts", middleware.UserAuth(), controller.GetDashboardTaskArtifacts)
+			taskRoute.GET("/:task_id/artifacts", middleware.UserAuth(), middleware.RejectGroupManager(), controller.GetDashboardTaskArtifacts)
 		}
 
 		vendorRoute := apiRouter.Group("/vendors")

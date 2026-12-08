@@ -18,12 +18,13 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { ColumnDef } from '@tanstack/react-table'
 import { GitBranch, Sparkles, KeyRound } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { Badge } from '@/components/ui/badge'
 import {
   Popover,
   PopoverContent,
@@ -47,9 +48,14 @@ import {
 import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { taskUsageUnitLabel } from '@/features/pricing/lib/task-price-display'
 import type { BillingUsageSchema } from '@/features/pricing/types'
+import { toIntlLocale } from '@/i18n/languages'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
+import {
+  formatLogQuota,
+  formatNumber,
+  formatTimestampToDate,
+} from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
@@ -128,6 +134,55 @@ function buildDetailSegments(
     adminSegments.push({ text: t('Quota clamped'), danger: true })
   }
   return [...adminSegments, ...segments]
+}
+
+const dataMaskingBadgeToneClass: Record<'emerald' | 'amber' | 'rose', string> =
+  {
+    rose: 'border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-300',
+    emerald:
+      'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+    amber:
+      'border-amber-500/20 bg-amber-500/10 text-amber-700/85 dark:text-amber-300/90',
+  }
+
+function resolveDataMaskingBadge(
+  other: LogOtherData | null,
+  isAdmin: boolean,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  locale: string | undefined
+): { label: string; tone: 'emerald' | 'amber' | 'rose' } | null {
+  if (!isAdmin || !other?.admin_info?.data_masking) return null
+  const dm = other.admin_info.data_masking
+  const replaced = dm.replaced ?? 0
+  const hasErrors = Boolean(dm.errors && Object.keys(dm.errors).length > 0)
+  const incomplete = Boolean(dm.truncated || hasErrors)
+  let hitCount = 0
+  for (const count of Object.values(dm.hits ?? {})) {
+    if (count > 0) hitCount += count
+  }
+  if (replaced > 0) {
+    return {
+      label: t('Masked {{count}}', {
+        count: formatNumber(replaced, locale),
+      }),
+      tone: incomplete ? 'amber' : 'emerald',
+    }
+  }
+  if (hitCount > 0) {
+    return {
+      label: t('Hits {{count}}', {
+        count: formatNumber(hitCount, locale),
+      }),
+      tone: 'amber',
+    }
+  }
+  if (incomplete) {
+    return {
+      label: t('Incomplete coverage'),
+      tone: 'amber',
+    }
+  }
+  return null
 }
 
 function buildTypeDetailSegments(
@@ -690,6 +745,7 @@ export function useCommonLogsColumns(
             <div className='flex w-fit flex-col gap-0.5'>
               <ModelBadge
                 modelName={modelInfo.name}
+                requestModel={modelInfo.requestModel}
                 actualModel={modelInfo.actualModel}
                 responseModel={modelInfo.responseModel}
               />
@@ -816,6 +872,7 @@ export function useCommonLogsColumns(
         header: t('Details'),
         cell: function DetailsCell({ row }) {
           const { t, i18n } = useTranslation()
+          const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
           const [dialogOpen, setDialogOpen] = useState(false)
           const log = row.original
           const other = parseLogOther(log.other)
@@ -839,6 +896,12 @@ export function useCommonLogsColumns(
             i18n.language,
             usageSchema
           )
+          const maskingBadge = resolveDataMaskingBadge(
+            other,
+            isAdmin,
+            t,
+            locale
+          )
           const primary = segments[0]
           const hasMore = segments.length > 1
           let primaryTextClass = 'text-foreground'
@@ -847,14 +910,12 @@ export function useCommonLogsColumns(
           } else if (primary?.danger) {
             primaryTextClass = 'text-red-600 dark:text-red-400'
           }
-          let detailPreview = (
-            <span className='text-muted-foreground/40'>—</span>
-          )
+          let detailPreview: ReactNode = null
           if (primary) {
             detailPreview = (
               <span
                 className={cn(
-                  'truncate leading-snug group-hover:underline',
+                  'min-w-0 truncate leading-snug group-hover:underline',
                   primaryTextClass
                 )}
               >
@@ -868,21 +929,34 @@ export function useCommonLogsColumns(
             )
           } else if (log.content) {
             detailPreview = (
-              <span className='text-muted-foreground truncate group-hover:underline'>
+              <span className='text-muted-foreground min-w-0 truncate group-hover:underline'>
                 {renderLogContent(other, t) ?? log.content}
               </span>
             )
+          } else if (!maskingBadge) {
+            detailPreview = <span className='text-muted-foreground/40'>—</span>
           }
 
           return (
             <>
               <button
                 type='button'
-                className='group flex max-w-[200px] items-center gap-1 text-left text-xs'
+                className='group flex max-w-[240px] items-center gap-1.5 text-left text-xs'
                 onClick={() => setDialogOpen(true)}
                 title={t('Click to view full details')}
               >
                 {detailPreview}
+                {maskingBadge && (
+                  <Badge
+                    variant='secondary'
+                    className={cn(
+                      'h-4.5 px-1.5 py-0 text-[11px] font-medium',
+                      dataMaskingBadgeToneClass[maskingBadge.tone]
+                    )}
+                  >
+                    {maskingBadge.label}
+                  </Badge>
+                )}
               </button>
               <DetailsDialog
                 log={log}
@@ -894,8 +968,8 @@ export function useCommonLogsColumns(
             </>
           )
         },
-        size: 180,
-        maxSize: 200,
+        size: 200,
+        maxSize: 240,
       }
     )
 

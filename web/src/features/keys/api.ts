@@ -25,7 +25,9 @@ import type {
   GetApiKeysResponse,
   SearchApiKeysParams,
   ApiKeyFormData,
+  ApiKeyGroupCount,
   TokenAutoGroupsConfig,
+  TokenDataMaskingMode,
 } from './types'
 
 // ============================================================================
@@ -36,8 +38,13 @@ import type {
 export async function getApiKeys(
   params: GetApiKeysParams = {}
 ): Promise<GetApiKeysResponse> {
-  const { p = 1, size = 10 } = params
-  const res = await api.get(`/api/token/?p=${p}&size=${size}`)
+  const { p = 1, size = 10, status, group, sort_by, sort_order } = params
+  const queryParams = new URLSearchParams({ p: String(p), size: String(size) })
+  if (status) queryParams.set('status', status)
+  if (group) queryParams.set('group', group)
+  if (sort_by) queryParams.set('sort_by', sort_by)
+  if (sort_order) queryParams.set('sort_order', sort_order)
+  const res = await api.get(`/api/token/?${queryParams.toString()}`)
   return res.data
 }
 
@@ -45,13 +52,33 @@ export async function getApiKeys(
 export async function searchApiKeys(
   params: SearchApiKeysParams
 ): Promise<GetApiKeysResponse> {
-  const { keyword = '', token = '', p, size } = params
+  const {
+    keyword = '',
+    token = '',
+    p,
+    size,
+    status,
+    group,
+    sort_by,
+    sort_order,
+  } = params
   const queryParams = new URLSearchParams()
   if (keyword) queryParams.set('keyword', keyword)
   if (token) queryParams.set('token', token)
   if (p != null) queryParams.set('p', String(p))
   if (size != null) queryParams.set('size', String(size))
+  if (status) queryParams.set('status', status)
+  if (group) queryParams.set('group', group)
+  if (sort_by) queryParams.set('sort_by', sort_by)
+  if (sort_order) queryParams.set('sort_order', sort_order)
   const res = await api.get(`/api/token/search?${queryParams.toString()}`)
+  return res.data
+}
+
+export async function getApiKeyGroupCounts(params: {
+  status?: string
+}): Promise<ApiResponse<ApiKeyGroupCount[]>> {
+  const res = await api.get('/api/token/group_counts', { params })
   return res.data
 }
 
@@ -123,5 +150,14 @@ export async function fetchTokenKeysBatch(ids: number[]): Promise<{
   data?: { keys: Record<number, string> }
 }> {
   const res = await api.post('/api/token/batch/keys', { ids })
+  return res.data
+}
+
+// Batch update data_masking_mode for multiple tokens (root session only)
+export async function batchUpdateApiKeyDataMasking(
+  ids: number[],
+  mode: TokenDataMaskingMode
+): Promise<ApiResponse<{ matched: number; updated: number }>> {
+  const res = await api.patch('/api/token/data_masking', { ids, mode })
   return res.data
 }

@@ -60,6 +60,40 @@ func appendUsageBillingPathForLog(other *model.LogOther, isLocalCountTokens bool
 	other.SetAdmin("usage_billing_path", usageBillingPathForLog(isLocalCountTokens, usage))
 }
 
+func appendUsageAuditForLog(
+	other *model.LogOther,
+	upstreamUsage *dto.Usage,
+	isLocalCountTokens bool,
+	localPromptTokens int,
+	localCompletionTokens int,
+	localCoverage string,
+) {
+	if other == nil {
+		return
+	}
+
+	usageAudit := make(map[string]interface{})
+	if upstreamUsage != nil && !isLocalCountTokens {
+		usageAudit["upstream_prompt_tokens"] = upstreamUsage.PromptTokens
+		usageAudit["upstream_completion_tokens"] = upstreamUsage.CompletionTokens
+		if reasoningTokens := upstreamUsage.GetReasoningTokens(); reasoningTokens > 0 {
+			usageAudit["upstream_reasoning_tokens"] = reasoningTokens
+		}
+	}
+	if localPromptTokens > 0 {
+		usageAudit["local_prompt_tokens"] = localPromptTokens
+	}
+	if localCompletionTokens > 0 {
+		usageAudit["local_completion_tokens"] = localCompletionTokens
+	}
+	if localCoverage != "" {
+		usageAudit["local_coverage"] = localCoverage
+	}
+	if len(usageAudit) > 0 {
+		other.SetPublic("usage_audit", usageAudit)
+	}
+}
+
 func usageFromBillingUsage(usage *dto.Usage) (*dto.Usage, bool) {
 	if usage == nil || usage.BillingUsage == nil {
 		return nil, false

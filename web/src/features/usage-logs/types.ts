@@ -45,6 +45,8 @@ export interface CommonFilters {
   channel?: string
 }
 
+export type LogDataMaskingFilter = 'hit' | 'replaced' | 'incomplete' | 'clean'
+
 /**
  * Common logs specific filters
  */
@@ -55,6 +57,7 @@ export interface CommonLogFilters extends CommonFilters {
   username?: string
   requestId?: string
   upstreamRequestId?: string
+  dataMasking?: LogDataMaskingFilter
 }
 
 /**
@@ -114,8 +117,35 @@ export interface ToolSurchargeItem {
   price: number
 }
 
+export interface DataMaskingMatchItem {
+  category: string
+  preview: string
+  placeholder?: string
+  action: 'replaced' | 'detected' | 'skipped_code' | string
+  count: number
+}
+
+export interface DataMaskingReport {
+  mode: string
+  hits?: Record<string, number>
+  severe_hits?: number
+  novel_severe_hits?: number
+  replaced?: number
+  items?: DataMaskingMatchItem[]
+  items_truncated?: boolean
+  errors?: Record<string, number>
+  elapsed_ms: number
+  truncated: boolean
+  partial?: boolean
+  outbound_verified?: boolean
+  outbound_bytes?: number
+  outbound_sha256?: string
+  outbound_residual?: number
+}
+
 export interface LogOtherData {
   admin_info?: {
+    data_masking?: DataMaskingReport
     request_policy?: PolicyEvent[]
     is_multi_key?: boolean
     multi_key_index?: number
@@ -135,6 +165,7 @@ export interface LogOtherData {
     admin_id?: number | string
     admin_role?: number
     auth_method?: 'session' | 'access_token' | string
+    payload_retention?: 'disabled_by_token' | string
     // Quota saturation marker: set when a quota conversion clamped at the
     // supported single-request bound (overflow/underflow) or hit a NaN fallback while computing
     // this request's charge. Admin-only (nested under admin_info).
@@ -146,6 +177,7 @@ export interface LogOtherData {
     }
     // Reject / intercept reason (admin only)
     reject_reason?: string
+    billing_model?: string
     task_plugin?: TaskPluginInfo
   }
   root_info?: {
@@ -177,14 +209,26 @@ export interface LogOtherData {
   // Login audit fields (type=7); visible to the log owner
   login_method?: string
   user_agent?: string
+  client_name?: string
+  client_version?: string
   request_path?: string
   request_conversion?: string[]
+  usage_audit?: {
+    upstream_prompt_tokens?: number
+    upstream_completion_tokens?: number
+    upstream_reasoning_tokens?: number
+    local_prompt_tokens?: number
+    local_completion_tokens?: number
+    local_coverage?: 'full' | 'partial'
+  }
   ws?: boolean
   audio?: boolean
   audio_input?: number
   audio_output?: number
   text_input?: number
   text_output?: number
+  estimated_prompt_tokens?: number
+  estimated_completion_tokens?: number
   cache_tokens?: number
   image_cache_tokens?: number
   billing_tokens?: Record<string, number>
@@ -204,6 +248,7 @@ export interface LogOtherData {
   cache_creation_ratio_1h?: number
   cache_creation_ratio_12h?: number
   is_model_mapped?: boolean
+  origin_model_name?: string
   upstream_model_name?: string
   // Diagnostic only. Whether the names disagree is derived in the UI via
   // isResponseModelMismatch so old rows follow the current comparison rule.
@@ -439,6 +484,7 @@ export interface GetLogsParams {
   group?: string
   request_id?: string
   upstream_request_id?: string
+  data_masking?: string
 }
 
 export interface GetLogsResponse {
@@ -449,6 +495,57 @@ export interface GetLogsResponse {
     total: number
     page: number
     page_size: number
+  }
+}
+
+export interface ManagedGroupLogItem {
+  created_at: number
+  type: 2 | 5
+  token_id: number
+  token_name: string
+  model_name: string
+  use_group: string
+  prompt_tokens: number
+  completion_tokens: number
+  cache_tokens?: number
+  cache_creation_tokens?: number
+  quota: number
+  use_time: number
+  is_stream: boolean
+  request_id: string
+  status_code?: number
+  error_type?: string
+  error_code?: string
+}
+
+export interface ManagedGroupLogsParams {
+  p?: number
+  page_size?: number
+  cursor?: string
+  start_timestamp: number
+  end_timestamp: number
+  type?: 2 | 5
+  group?: string
+  token_id?: number
+  model_name?: string
+  request_id?: string
+}
+
+export interface ManagedGroupLogsResponse {
+  success: boolean
+  message?: string
+  data?: {
+    page: number
+    page_size: number
+    has_more: boolean
+    next_cursor?: string
+    consistency_model?: string
+    window_closed?: boolean
+    settled_before_ts?: number
+    cleanup_before_ts?: number | null
+    groups: string[]
+    group_descriptions: Record<string, string>
+    items: ManagedGroupLogItem[]
   }
 }
 
@@ -463,12 +560,42 @@ export interface GetLogStatsParams {
   group?: string
   request_id?: string
   upstream_request_id?: string
+  data_masking?: string
 }
 
 export interface GetLogStatsResponse {
   success: boolean
   message?: string
   data?: LogStatistics
+}
+
+export interface RelayCallArchive {
+  id: number
+  request_id: string
+  user_id: number
+  token_id: number
+  channel_id: number
+  model_name: string
+  relay_mode: number
+  relay_format: string
+  is_stream: boolean
+  request_body: string
+  response_body: string
+  request_body_bytes: number
+  response_body_bytes: number
+  request_truncated: boolean
+  response_truncated: boolean
+  status_code: number
+  error_message: string
+  created_at: number
+  updated_at: number
+  payload_retention_disabled?: boolean
+}
+
+export interface GetRelayCallArchiveResponse {
+  success: boolean
+  message?: string
+  data?: RelayCallArchive
 }
 
 // ============================================================================

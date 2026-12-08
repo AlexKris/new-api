@@ -2,6 +2,7 @@ package dto
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
@@ -141,6 +142,108 @@ func TestOpenAIResponsesRequestPreserveExplicitZeroValues(t *testing.T) {
 	require.True(t, gjson.GetBytes(encoded, "top_p").Exists())
 	require.True(t, gjson.GetBytes(encoded, "frequency_penalty").Exists())
 	require.True(t, gjson.GetBytes(encoded, "presence_penalty").Exists())
+}
+
+func TestOpenAIResponsesRequestGetTokenCountMetaIncludesStructuredInputItems(t *testing.T) {
+	raw := []byte(`{
+		"model":"gpt-4.1",
+		"input":[
+			{
+				"type":"message",
+				"role":"user",
+				"content":[
+					{"type":"input_text","text":"visible message"},
+					{"type":"output_text","text":"visible assistant history"}
+				]
+			},
+			{
+				"type":"function_call",
+				"name":"lookup_user",
+				"arguments":"{\"user_id\":42}"
+			},
+			{
+				"type":"function_call_output",
+				"call_id":"call_1",
+				"output":{"status":"ok","rows":[{"name":"Ada"}]}
+			},
+			{
+				"type":"reasoning",
+				"summary":[{"type":"summary_text","text":"reasoning summary"}],
+				"content":[{"type":"reasoning_text","text":"reasoning content"}],
+				"encrypted_content":"encrypted reasoning payload"
+			},
+			{
+				"type":"custom_tool_call",
+				"name":"shell",
+				"input":"git status --short"
+			},
+			{
+				"type":"custom_tool_call_output",
+				"output":"working tree clean"
+			},
+			{
+				"type":"additional_tools",
+				"tools":[{"name":"browser","description":"inspect the page"}]
+			}
+		]
+	}`)
+
+	var req OpenAIResponsesRequest
+	require.NoError(t, kitutil.Unmarshal(raw, &req))
+
+	meta := req.GetTokenCountMeta()
+	require.NotNil(t, meta)
+	assert.Contains(t, meta.CombineText, "visible message")
+	assert.Contains(t, meta.CombineText, "visible assistant history")
+	assert.Equal(t, 1, strings.Count(meta.CombineText, "visible message"))
+	assert.Contains(t, meta.CombineText, "lookup_user")
+	assert.Equal(t, 1, strings.Count(meta.CombineText, "lookup_user"), "tool-call text must not be counted twice")
+	assert.Equal(t, 1, strings.Count(meta.CombineText, "git status --short"))
+	assert.Contains(t, meta.CombineText, `{"user_id":42}`)
+	assert.Contains(t, meta.CombineText, `"status":"ok"`)
+	assert.Contains(t, meta.CombineText, "Ada")
+	assert.Contains(t, meta.CombineText, "reasoning summary")
+	assert.Contains(t, meta.CombineText, "reasoning content")
+	assert.Contains(t, meta.CombineText, "git status --short")
+	assert.Contains(t, meta.CombineText, "working tree clean")
+	assert.Contains(t, meta.CombineText, "inspect the page")
+	assert.NotContains(t, meta.CombineText, "encrypted reasoning payload")
+	assert.True(t, meta.TokenCountPartial)
+}
+
+func TestOpenAIResponsesRequestGetTokenCountMetaSkipsDataURLInStructuredToolOutput(t *testing.T) {
+	payload := strings.Repeat("iVBORw0KGgo", 4096)
+	raw := []byte(`{
+		"model":"gpt-5",
+		"input":[
+			{"type":"function_call_output","call_id":"call_1","output":{"type":"input_image","image_url":"data:image/png;base64,` + payload + `"}},
+			{"type":"custom_tool_call_output","call_id":"call_2","output":{"status":"ok","screenshot":"data:image/png;base64,` + payload + `"}}
+		]
+	}`)
+
+	var req OpenAIResponsesRequest
+	require.NoError(t, kitutil.Unmarshal(raw, &req))
+
+	meta := req.GetTokenCountMeta()
+	require.NotNil(t, meta)
+	assert.NotContains(t, meta.CombineText, payload, "Base64 media must not be estimated as text")
+	assert.Less(t, len(meta.CombineText), 1024)
+	assert.True(t, meta.TokenCountPartial, "skipped media leaves the local estimate partial")
+}
+
+func TestOpenAIResponsesRequestGetTokenCountMetaMarksUnknownInputPartial(t *testing.T) {
+	raw := []byte(`{
+		"model":"gpt-4.1",
+		"input":[{"type":"unknown","text":"not locally countable"}]
+	}`)
+
+	var req OpenAIResponsesRequest
+	require.NoError(t, kitutil.Unmarshal(raw, &req))
+
+	meta := req.GetTokenCountMeta()
+	require.NotNil(t, meta)
+	assert.True(t, meta.TokenCountPartial)
+	assert.NotContains(t, meta.CombineText, "not locally countable")
 }
 
 func TestOpenAIResponsesRequestPreserveQwenThinkingBudget(t *testing.T) {

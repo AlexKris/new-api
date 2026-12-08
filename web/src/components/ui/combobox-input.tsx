@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Check, ChevronsUpDown } from 'lucide-react'
+import { Check, ChevronsUpDown, X } from 'lucide-react'
 import * as React from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
@@ -222,6 +222,8 @@ export function ComboboxInput({
     !disabled &&
     (filteredOptions.length > 0 || (allowCustomValue && searchValue.trim()))
 
+  const showClearButton = Boolean(allowCustomValue && !disabled && value)
+
   return (
     <div ref={containerRef} className='relative'>
       <Input
@@ -280,9 +282,28 @@ export function ComboboxInput({
           handleKeyDown(event)
           if (!event.defaultPrevented) onKeyDown?.(event)
         }}
-        className={cn('pr-9', className)}
+        className={cn(showClearButton ? 'pr-13' : 'pr-9', className)}
       />
-      <ChevronsUpDown className='pointer-events-none absolute top-1/2 right-3 size-4 shrink-0 -translate-y-1/2 opacity-50' />
+      {showClearButton && (
+        <button
+          type='button'
+          tabIndex={-1}
+          aria-label={t('Clear')}
+          className='text-muted-foreground hover:text-foreground absolute top-1/2 right-7 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm transition-colors'
+          onMouseDown={(e) => {
+            e.preventDefault()
+          }}
+          onClick={() => {
+            onValueChange('')
+            setSearchValue('')
+            setSearchChanged(false)
+            setOpen(false)
+          }}
+        >
+          <X className='size-3.5' />
+        </button>
+      )}
+      <ChevronsUpDown className='pointer-events-none absolute top-1/2 right-2.5 size-4 shrink-0 -translate-y-1/2 opacity-50' />
 
       {showDropdown &&
         dropdown &&

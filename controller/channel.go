@@ -535,8 +535,12 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	if err := channel.ValidateSettings(); err != nil {
 		return common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": err.Error()})
 	}
+	setting, parseErr := channel.ParseSetting()
+	if parseErr != nil {
+		return common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": parseErr.Error()})
+	}
 	if channel.Type == constant.ChannelTypeTaskPlugin {
-		pluginKey := strings.TrimSpace(channel.GetSetting().TaskPluginKey)
+		pluginKey := strings.TrimSpace(setting.TaskPluginKey)
 		if pluginKey == "" {
 			return fmt.Errorf("task plugin key is required")
 		}
@@ -559,7 +563,6 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 		}
 	}
 
-	setting := channel.GetSetting()
 	if channel.Type != constant.ChannelTypeNewAPI && len(setting.TaskExtendPluginKeys) > 0 {
 		return fmt.Errorf("task_extend_plugin_keys is only supported on New API channels")
 	}
@@ -729,6 +732,89 @@ func getVertexArrayKeys(keys string) ([]string, error) {
 	return cleanKeys, nil
 }
 
+func resolveRequestedChannelDataMaskingPolicy(settingStr *string) (string, bool, error) {
+	if settingStr == nil || strings.TrimSpace(*settingStr) == "" {
+		return "", false, nil
+	}
+	var rawMap map[string]any
+	if err := common.Unmarshal([]byte(*settingStr), &rawMap); err != nil {
+		return "", false, common.NewMessage("Invalid parameters")
+	}
+	var rawPolicy any
+	var hasPolicy bool
+	var rawEnabled any
+	var hasEnabled bool
+	for k, v := range rawMap {
+		switch {
+		case strings.EqualFold(k, "data_masking_policy"):
+			if hasPolicy {
+				return "", true, common.NewMessage("Invalid parameters")
+			}
+			rawPolicy = v
+			hasPolicy = true
+		case strings.EqualFold(k, "data_masking_enabled"):
+			if hasEnabled {
+				return "", true, common.NewMessage("Invalid parameters")
+			}
+			rawEnabled = v
+			hasEnabled = true
+		}
+	}
+	var decoded dto.ChannelSettings
+	if err := common.Unmarshal([]byte(*settingStr), &decoded); err != nil {
+		return "", hasPolicy || hasEnabled, common.NewMessage("Invalid parameters")
+	}
+	if !hasPolicy && !hasEnabled {
+		if decoded.EffectiveDataMaskingPolicy() != dto.ChannelDataMaskingPolicyUnset {
+			return "", true, common.NewMessage("Invalid parameters")
+		}
+		return "", false, nil
+	}
+	var policyPtr *string
+	if hasPolicy && rawPolicy != nil {
+		p, ok := rawPolicy.(string)
+		if !ok {
+			return "", true, common.NewMessage("Invalid parameters")
+		}
+		if p != "" {
+			policyPtr = &p
+		}
+	}
+	var enabledPtr *bool
+	if hasEnabled && rawEnabled != nil {
+		b, ok := rawEnabled.(bool)
+		if !ok {
+			return "", true, common.NewMessage("Invalid parameters")
+		}
+		enabledPtr = &b
+	}
+	return resolveChannelMaskingPolicyInputs(policyPtr, enabledPtr)
+}
+
+func resolveChannelMaskingPolicyInputs(policyPtr *string, enabledPtr *bool) (string, bool, error) {
+	if policyPtr == nil && enabledPtr == nil {
+		return "", false, nil
+	}
+	if policyPtr != nil {
+		policy := *policyPtr
+		if !dto.IsValidChannelDataMaskingPolicy(policy) {
+			return "", true, common.NewMessage("Invalid parameters")
+		}
+		if enabledPtr != nil {
+			expectedLegacy := policy == dto.ChannelDataMaskingPolicyRequired
+			if *enabledPtr != expectedLegacy {
+				return "", true, common.NewMessage("Invalid parameters")
+			}
+		}
+		return policy, true, nil
+	}
+	if *enabledPtr {
+		return dto.ChannelDataMaskingPolicyRequired, true, nil
+	}
+	// Legacy boolean false maps strictly to unset, never trusted_plaintext.
+	return dto.ChannelDataMaskingPolicyUnset, true, nil
+}
+
 func AddChannel(c *gin.Context) {
 	addChannelRequest := AddChannelRequest{}
 	err := c.ShouldBindJSON(&addChannelRequest)
@@ -738,15 +824,22 @@ func AddChannel(c *gin.Context) {
 	}
 
 	// Binding a plugin needs the same permission on a New API channel as the
-	// type-61 channel dedicated to it.
-	if addChannelRequest.Channel != nil &&
-		(addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin || len(addChannelRequest.Channel.GetSetting().TaskPluginBindings()) > 0) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "task plugin channels require the task_plugin.bind permission",
-		})
-		return
+	// type-61 channel dedicated to it. Use side-effect-free ParseSetting so
+	// invalid JSON never mutates or persists rows before validation.
+	if addChannelRequest.Channel != nil {
+		parsedSetting, settingErr := addChannelRequest.Channel.ParseSetting()
+		if settingErr != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": settingErr.Error()}))
+			return
+		}
+		if (addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin || len(parsedSetting.TaskPluginBindings()) > 0) &&
+			!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "task plugin channels require the task_plugin.bind permission",
+			})
+			return
+		}
 	}
 
 	baseURLFromPluginDefault := addChannelRequest.Channel != nil &&
@@ -757,6 +850,44 @@ func AddChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	addMaskingPolicy, addMaskingSpecified, addMaskingErr := resolveRequestedChannelDataMaskingPolicy(addChannelRequest.Channel.Setting)
+	if addMaskingErr != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, addMaskingErr)
+		return
+	}
+	if addMaskingSpecified && addMaskingPolicy != dto.ChannelDataMaskingPolicyUnset {
+		if c.GetInt("role") != common.RoleRootUser {
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+			return
+		}
+		if c.GetBool("use_access_token") {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "AUTH_SESSION_REQUIRED",
+				"message": "This operation requires dashboard session authentication. API access token is not allowed.",
+			})
+			return
+		}
+		setting, parseErr := addChannelRequest.Channel.ParseSetting()
+		if parseErr != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		setting.DataMaskingPolicy = addMaskingPolicy
+		setting.DataMaskingEnabled = addMaskingPolicy == dto.ChannelDataMaskingPolicyRequired
+		addChannelRequest.Channel.SetSetting(setting)
+	} else if addChannelRequest.Channel.Setting != nil && strings.TrimSpace(*addChannelRequest.Channel.Setting) != "" {
+		// Re-serialize setting canonically so persisted JSON always matches the
+		// authorized unset policy and cannot retain mixed-case policy keys.
+		setting, parseErr := addChannelRequest.Channel.ParseSetting()
+		if parseErr != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		setting.DataMaskingPolicy = ""
+		setting.DataMaskingEnabled = false
+		addChannelRequest.Channel.SetSetting(setting)
+	}
 
 	addChannelRequest.Channel.CreatedTime = common.GetTimestamp()
 	keys := make([]string, 0)
@@ -764,7 +895,12 @@ func AddChannel(c *gin.Context) {
 	case "multi_to_single":
 		addChannelRequest.Channel.ChannelInfo.IsMultiKey = true
 		addChannelRequest.Channel.ChannelInfo.MultiKeyMode = addChannelRequest.MultiKeyMode
-		if addChannelRequest.Channel.Type == constant.ChannelTypeVertexAi && addChannelRequest.Channel.GetOtherSettings().VertexKeyType != dto.VertexKeyTypeAPIKey {
+		otherSettings, otherErr := addChannelRequest.Channel.ParseOtherSettings()
+		if otherErr != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": otherErr.Error()}))
+			return
+		}
+		if addChannelRequest.Channel.Type == constant.ChannelTypeVertexAi && otherSettings.VertexKeyType != dto.VertexKeyTypeAPIKey {
 			array, err := getVertexArrayKeys(addChannelRequest.Channel.Key)
 			if err != nil {
 				common.ApiError(c, err)
@@ -786,7 +922,12 @@ func AddChannel(c *gin.Context) {
 		}
 		keys = []string{addChannelRequest.Channel.Key}
 	case "batch":
-		if addChannelRequest.Channel.Type == constant.ChannelTypeVertexAi && addChannelRequest.Channel.GetOtherSettings().VertexKeyType != dto.VertexKeyTypeAPIKey {
+		otherSettings, otherErr := addChannelRequest.Channel.ParseOtherSettings()
+		if otherErr != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": otherErr.Error()}))
+			return
+		}
+		if addChannelRequest.Channel.Type == constant.ChannelTypeVertexAi && otherSettings.VertexKeyType != dto.VertexKeyTypeAPIKey {
 			// multi json
 			keys, err = getVertexArrayKeys(addChannelRequest.Channel.Key)
 			if err != nil {
@@ -819,8 +960,22 @@ func AddChannel(c *gin.Context) {
 		}
 		channels = append(channels, *localChannel)
 	}
-	err = model.BatchInsertChannels(channels)
+	auditPolicy := ""
+	var auditCtx model.SecurityAuditContext
+	if addMaskingSpecified && addMaskingPolicy != dto.ChannelDataMaskingPolicyUnset {
+		auditPolicy = addMaskingPolicy
+		auditCtx = model.BuildSecurityAuditContext(c)
+	}
+	err = model.BatchInsertChannelsWithMaskingAudit(channels, auditPolicy, auditCtx)
 	if err != nil {
+		if errors.Is(err, model.ErrDataMaskingExplicitExemptionDisabled) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "FEATURE_DISABLED",
+				"message": "Explicit trusted plaintext channel authorization is currently disabled.",
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -980,10 +1135,10 @@ func EditTagChannels(c *gin.Context) {
 		common.ApiErrorT(c, "Tag cannot be empty")
 		return
 	}
-	if (channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
-		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
-		return
+	if channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil {
+		if !requireChannelSensitiveWrite(c) {
+			return
+		}
 	}
 	if channelTag.ParamOverride != nil {
 		trimmed := strings.TrimSpace(*channelTag.ParamOverride)
@@ -1087,13 +1242,17 @@ func UpdateChannel(c *gin.Context) {
 	}
 	clearChannelReadOnlyFields(&channel, requestData)
 
-	if channel.Type == constant.ChannelTypeTaskPlugin &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "task plugin channels require the task_plugin.bind permission",
-		})
-		return
+	if channel.Type == constant.ChannelTypeTaskPlugin {
+		if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "task plugin channels require the task_plugin.bind permission",
+			})
+			return
+		}
+		if !requireChannelAccessTokenPermission(c, authz.TaskPluginBind) {
+			return
+		}
 	}
 
 	baseURLFromPluginDefault := channel.Type == constant.ChannelTypeTaskPlugin &&
@@ -1109,11 +1268,19 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	originProxy := originChannel.GetSetting().Proxy
+	originSetting, _ := originChannel.ParseSetting()
+	originProxy := originSetting.Proxy
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
+	var parsedReqSetting dto.ChannelSettings
 	if settingProvided {
-		newProxy, _ := service.NormalizeProxyURL(channel.GetSetting().Proxy)
+		var reqSettingErr error
+		parsedReqSetting, reqSettingErr = channel.ParseSetting()
+		if reqSettingErr != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": reqSettingErr.Error()}))
+			return
+		}
+		newProxy, _ := service.NormalizeProxyURL(parsedReqSetting.Proxy)
 		normalizedOriginProxy, originProxyErr := service.NormalizeProxyURL(originProxy)
 		proxyChanged = originProxyErr != nil || normalizedOriginProxy != newProxy
 	}
@@ -1121,21 +1288,24 @@ func UpdateChannel(c *gin.Context) {
 	// channel type; resubmitting an unchanged New API binding list does not, so
 	// administrators without it can still edit the rest of a gateway channel.
 	if settingProvided &&
-		!slices.Equal(channel.GetSetting().TaskPluginBindings(), originChannel.GetSetting().TaskPluginBindings()) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "task plugin channels require the task_plugin.bind permission",
-		})
-		return
+		!slices.Equal(parsedReqSetting.TaskPluginBindings(), originSetting.TaskPluginBindings()) {
+		if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "task plugin channels require the task_plugin.bind permission",
+			})
+			return
+		}
+		if !requireChannelAccessTokenPermission(c, authz.TaskPluginBind) {
+			return
+		}
 	}
 
 	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
 	channel.ChannelInfo = originChannel.ChannelInfo
 
 	if channelHasSensitiveChanges(&channel, originChannel, requestData) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
-		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+		!requireChannelSensitiveWrite(c) {
 		return
 	}
 
@@ -1169,7 +1339,12 @@ func UpdateChannel(c *gin.Context) {
 				}
 
 				// 处理 Vertex AI 的特殊情况
-				if channel.Type == constant.ChannelTypeVertexAi && channel.GetOtherSettings().VertexKeyType != dto.VertexKeyTypeAPIKey {
+				otherSettings, otherErr := channel.ParseOtherSettings()
+				if otherErr != nil {
+					common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid channel settings format: {{error}}", map[string]any{"error": otherErr.Error()}))
+					return
+				}
+				if channel.Type == constant.ChannelTypeVertexAi && otherSettings.VertexKeyType != dto.VertexKeyTypeAPIKey {
 					// 尝试解析新密钥为JSON数组
 					if strings.HasPrefix(strings.TrimSpace(channel.Key), "[") {
 						array, err := getVertexArrayKeys(channel.Key)
@@ -1221,8 +1396,45 @@ func UpdateChannel(c *gin.Context) {
 			// 覆盖模式：直接使用新密钥（默认行为，不需要特殊处理）
 		}
 	}
-	err = channel.Update()
+	var requestedMaskingPolicy string
+	var maskingPolicySpecified bool
+	if settingProvided {
+		var maskingErr error
+		requestedMaskingPolicy, maskingPolicySpecified, maskingErr = resolveRequestedChannelDataMaskingPolicy(channel.Setting)
+		if maskingErr != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, maskingErr)
+			return
+		}
+		originMaskingPolicy, originParseErr := originChannel.EffectiveDataMaskingPolicy()
+		if maskingPolicySpecified && (originParseErr != nil || requestedMaskingPolicy != originMaskingPolicy) {
+			if c.GetInt("role") != common.RoleRootUser {
+				common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+				return
+			}
+			if c.GetBool("use_access_token") {
+				c.JSON(http.StatusForbidden, gin.H{
+					"success": false,
+					"code":    "AUTH_SESSION_REQUIRED",
+					"message": "This operation requires dashboard session authentication. API access token is not allowed.",
+				})
+				return
+			}
+		}
+	}
+	maskingPolicyChanged, _, err := channel.UpdateWithDataMaskingPolicy(
+		maskingPolicySpecified && c.GetInt("role") == common.RoleRootUser && !c.GetBool("use_access_token"),
+		requestedMaskingPolicy,
+		model.BuildSecurityAuditContext(c),
+	)
 	if err != nil {
+		if errors.Is(err, model.ErrDataMaskingExplicitExemptionDisabled) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "FEATURE_DISABLED",
+				"message": "Explicit trusted plaintext channel authorization is currently disabled.",
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -1246,6 +1458,25 @@ func UpdateChannel(c *gin.Context) {
 	}
 	if channel.Key != "" && channel.Key != originChannel.Key {
 		changedFields = append(changedFields, "key")
+	}
+	if !equalStringPtr(channel.Setting, originChannel.Setting) {
+		changedFields = append(changedFields, "setting")
+		if maskingPolicyChanged {
+			changedFields = append(changedFields, "setting.data_masking_policy")
+			updatedSetting, _ := channel.ParseSetting()
+			if updatedSetting.DataMaskingEnabled != originSetting.DataMaskingEnabled {
+				changedFields = append(changedFields, "setting.data_masking_enabled")
+			}
+		}
+	}
+	if channel.OtherSettings != originChannel.OtherSettings {
+		changedFields = append(changedFields, "settings")
+	}
+	if !equalStringPtr(channel.ParamOverride, originChannel.ParamOverride) {
+		changedFields = append(changedFields, "param_override")
+	}
+	if !equalStringPtr(channel.HeaderOverride, originChannel.HeaderOverride) {
+		changedFields = append(changedFields, "header_override")
 	}
 	updateAudit := map[string]any{
 		"id":             channel.Id,
@@ -1293,6 +1524,62 @@ func UpdateChannelStatus(c *gin.Context) {
 		"success": true,
 		"message": "",
 		"data":    changed,
+	})
+}
+
+func UpdateChannelDataMaskingBatch(c *gin.Context) {
+	if c.GetInt("role") != common.RoleRootUser {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
+	if c.GetBool("use_access_token") {
+		c.JSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"code":    "AUTH_SESSION_REQUIRED",
+			"message": "This operation requires dashboard session authentication. API access token is not allowed.",
+		})
+		return
+	}
+	var request struct {
+		Ids     []int   `json:"ids"`
+		Policy  *string `json:"policy"`
+		Enabled *bool   `json:"enabled"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil || len(request.Ids) == 0 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	policy, specified, policyErr := resolveChannelMaskingPolicyInputs(request.Policy, request.Enabled)
+	if policyErr != nil || !specified {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if policy == dto.ChannelDataMaskingPolicyTrustedPlaintext && !common.IsDataMaskingExplicitExemptionEnabled() {
+		c.JSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"code":    "FEATURE_DISABLED",
+			"message": "Explicit trusted plaintext channel authorization is currently disabled.",
+		})
+		return
+	}
+	if len(request.Ids) > 200 {
+		common.ApiErrorT(c, "Too many items in batch request, maximum is {{max}}", map[string]any{"max": 200})
+		return
+	}
+	matched, changedChannels, err := model.BatchUpdateChannelDataMaskingPolicy(request.Ids, policy, model.BuildSecurityAuditContext(c))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if len(changedChannels) > 0 {
+		model.InitChannelCache()
+	}
+	// Each changed channel's policy transition is durably recorded inside the
+	// primary-DB transaction via security_audit_outbox and relayed to LOG_DB.
+	markAuditLogged(c)
+	common.ApiSuccess(c, gin.H{
+		"matched": matched,
+		"updated": len(changedChannels),
 	})
 }
 
@@ -1564,7 +1851,13 @@ func CopyChannel(c *gin.Context) {
 		common.ApiErrorT(c, "Failed to fetch channel. Please try again later")
 		return
 	}
-	if (origin.Type == constant.ChannelTypeTaskPlugin || len(origin.GetSetting().TaskPluginBindings()) > 0) &&
+	originSetting, parseErr := origin.ParseSetting()
+	if parseErr != nil {
+		common.SysError(common.LogText("failed to parse source channel settings for copy: %s", parseErr.Error()))
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": "Failed to copy channel: invalid channel settings"})
+		return
+	}
+	if (origin.Type == constant.ChannelTypeTaskPlugin || len(originSetting.TaskPluginBindings()) > 0) &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "task plugin channels require the task_plugin.bind permission"})
 		return
@@ -1577,6 +1870,10 @@ func CopyChannel(c *gin.Context) {
 	clone.Name = origin.Name + suffix
 	clone.TestTime = 0
 	clone.ResponseTime = 0
+	// Copied channels NEVER inherit explicit plaintext authorization; reset to unset.
+	originSetting.DataMaskingPolicy = ""
+	originSetting.DataMaskingEnabled = false
+	clone.SetSetting(originSetting)
 	if resetBalance {
 		clone.Balance = 0
 		clone.UsedQuota = 0
@@ -1655,8 +1952,7 @@ func ManageMultiKeys(c *gin.Context) {
 		return
 	}
 	if multiKeyActionRequiresSensitiveWrite(request.Action) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
-		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+		!requireChannelSensitiveWrite(c) {
 		return
 	}
 
@@ -1811,7 +2107,7 @@ func ManageMultiKeys(c *gin.Context) {
 		channel.ChannelInfo.MultiKeyStatusList[keyIndex] = 2 // disabled
 
 		shouldCloseWebSocket := disableMultiKeyChannelIfUnavailable(channel)
-		err = channel.Update()
+		err = channel.UpdateMultiKeyFields()
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -1847,7 +2143,7 @@ func ManageMultiKeys(c *gin.Context) {
 		}
 		restoreMultiKeyChannelIfAvailable(channel)
 
-		err = channel.Update()
+		err = channel.UpdateMultiKeyFields()
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -1869,7 +2165,7 @@ func ManageMultiKeys(c *gin.Context) {
 		channel.ChannelInfo.MultiKeyDisabledReason = make(map[int]string)
 		restoreMultiKeyChannelIfAvailable(channel)
 
-		err = channel.Update()
+		err = channel.UpdateMultiKeyFields()
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -1911,7 +2207,7 @@ func ManageMultiKeys(c *gin.Context) {
 		}
 
 		shouldCloseWebSocket := disableMultiKeyChannelIfUnavailable(channel)
-		err = channel.Update()
+		err = channel.UpdateMultiKeyFields()
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -1982,7 +2278,7 @@ func ManageMultiKeys(c *gin.Context) {
 		channel.ChannelInfo.MultiKeyDisabledReason = newDisabledReason
 
 		shouldCloseWebSocket := disableMultiKeyChannelIfUnavailable(channel)
-		err = channel.Update()
+		err = channel.UpdateMultiKeyFields()
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -2047,7 +2343,7 @@ func ManageMultiKeys(c *gin.Context) {
 		channel.ChannelInfo.MultiKeyDisabledReason = newDisabledReason
 
 		shouldCloseWebSocket := disableMultiKeyChannelIfUnavailable(channel)
-		err = channel.Update()
+		err = channel.UpdateMultiKeyFields()
 		if err != nil {
 			common.ApiError(c, err)
 			return

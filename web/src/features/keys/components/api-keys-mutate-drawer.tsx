@@ -35,6 +35,16 @@ import {
   sideDrawerSwitchItemClassName,
 } from '@/components/drawer-layout'
 import { MultiSelect } from '@/components/multi-select'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import {
   Collapsible,
@@ -52,6 +62,14 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import {
   Sheet,
   SheetClose,
   SheetContent,
@@ -62,16 +80,19 @@ import {
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { getPolicyConfig } from '@/features/system-settings/request-policies/api'
 import { RelatedPolicyLink } from '@/features/system-settings/request-policies/related-policy-link'
 import { useStatus } from '@/hooks/use-status'
 import { getUserModels, getUserGroups } from '@/lib/api'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
 import { handleServerError } from '@/lib/handle-server-error'
+import { ROLE } from '@/lib/roles'
 import {
   requireServerSuccess,
   translateServerText,
 } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   createApiKey,
@@ -84,10 +105,11 @@ import {
   getApiKeyFormSchema,
   type ApiKeyFormValues,
   getApiKeyFormDefaultValues,
+  resolveTokenDataMaskingMode,
   transformFormDataToPayload,
   transformApiKeyToFormDefaults,
 } from '../lib'
-import type { ApiKey } from '../types'
+import type { ApiKey, TokenDataMaskingMode } from '../types'
 import {
   ApiKeyGroupCombobox,
   type ApiKeyGroupOption,
@@ -113,10 +135,14 @@ export function ApiKeysMutateDrawer({
   const { status, loading: statusLoading } = useStatus()
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [retentionConfirmOpen, setRetentionConfirmOpen] = useState(false)
   const [initializedTarget, setInitializedTarget] = useState<string | null>(
     null
   )
   const defaultUseAutoGroup = status?.default_use_auto_group === true
+  const isRoot = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
 
   // Fetch models
   const { data: modelsData } = useQuery({
@@ -161,17 +187,42 @@ export function ApiKeysMutateDrawer({
     staleTime: 0,
   })
 
+  const { data: policyConfig } = useQuery({
+    queryKey: ['request-policy-config'],
+    queryFn: getPolicyConfig,
+    enabled: open && isRoot,
+    retry: false,
+  })
+  const globalMaskingAllTokens =
+    policyConfig?.options?.['data_masking_setting.all_tokens'] === undefined
+      ? null
+      : policyConfig.options['data_masking_setting.all_tokens'] === 'true'
+  const globalMaskingMode = policyConfig?.options?.['data_masking_setting.mode']
+
   const models = modelsData?.data || []
-  const groups = useMemo<ApiKeyGroupOption[]>(
-    () =>
-      Object.entries(groupsData?.data || {}).map(([key, info]) => ({
-        value: key,
-        label: key,
-        desc: info.desc ? translateServerText(t, info.desc) : key,
-        ratio: info.ratio,
-      })),
-    [groupsData, t]
-  )
+  const existingTokenGroup = apiKeyData?.data?.group?.trim() ?? ''
+  const groups = useMemo<ApiKeyGroupOption[]>(() => {
+    const list = Object.entries(groupsData?.data || {}).map(([key, info]) => ({
+      value: key,
+      label: key,
+      desc: info.desc ? translateServerText(t, info.desc) : key,
+      ratio: info.ratio,
+    }))
+    if (
+      isUpdate &&
+      existingTokenGroup !== '' &&
+      existingTokenGroup !== 'auto' &&
+      !list.some((item) => item.value === existingTokenGroup)
+    ) {
+      list.push({
+        value: existingTokenGroup,
+        label: existingTokenGroup,
+        desc: t('Current group (unavailable)'),
+        ratio: 1,
+      })
+    }
+    return list
+  }, [groupsData, t, isUpdate, existingTokenGroup])
   const backendHasAuto = groups.some((g) => g.value === 'auto')
   const availableAutoGroupNames = useMemo(
     () => groups.filter((group) => group.value !== 'auto').map((g) => g.value),
@@ -211,6 +262,7 @@ export function ApiKeysMutateDrawer({
       form.reset(
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
+      setRetentionConfirmOpen(false)
       setInitializedTarget(null)
       return
     }
@@ -290,7 +342,17 @@ export function ApiKeysMutateDrawer({
   const onSubmit = async (data: ApiKeyFormValues) => {
     setIsSubmitting(true)
     try {
-      const basePayload = transformFormDataToPayload(data)
+      const initialMaskingMode =
+        isUpdate && apiKeyData?.data
+          ? resolveTokenDataMaskingMode(apiKeyData.data)
+          : null
+      const includeDataMaskingPolicy =
+        isRoot && (!isUpdate || data.data_masking_mode !== initialMaskingMode)
+      const basePayload = transformFormDataToPayload(
+        data,
+        isRoot,
+        includeDataMaskingPolicy
+      )
 
       if (isUpdate && currentRow) {
         const result = await updateApiKey({
@@ -748,6 +810,139 @@ export function ApiKeysMutateDrawer({
                       )}
                     />
 
+                    {isRoot && (
+                      <>
+                        <FormField
+                          control={form.control}
+                          name='retain_payload'
+                          render={({ field }) => (
+                            <FormItem
+                              className={sideDrawerSwitchItemClassName()}
+                            >
+                              <div className='flex flex-col gap-0.5'>
+                                <FormLabel className='text-sm'>
+                                  {t('Record full input and output')}
+                                </FormLabel>
+                                <FormDescription className='text-xs'>
+                                  {t(
+                                    'Keep complete request and response payloads for audit.'
+                                  )}
+                                </FormDescription>
+                              </div>
+                              <FormControl>
+                                <Switch
+                                  checked={field.value}
+                                  onCheckedChange={(checked) => {
+                                    if (!checked) {
+                                      setRetentionConfirmOpen(true)
+                                      return
+                                    }
+                                    field.onChange(true)
+                                  }}
+                                  aria-label={t('Record full input and output')}
+                                />
+                              </FormControl>
+                            </FormItem>
+                          )}
+                        />
+                        <FormField
+                          control={form.control}
+                          name='data_masking_mode'
+                          render={({ field }) => {
+                            const modeItems: Array<{
+                              value: TokenDataMaskingMode
+                              label: string
+                            }> = [
+                              {
+                                value: 'inherit',
+                                label: t('Inherit global policy'),
+                              },
+                              {
+                                value: 'enabled',
+                                label: t('Always mask'),
+                              },
+                              {
+                                value: 'exempt',
+                                label: t('Exempt this key'),
+                              },
+                            ]
+                            let effectiveHint = t(
+                              'Follows the global "All API keys" data masking policy.'
+                            )
+                            if (field.value === 'exempt') {
+                              effectiveHint = t(
+                                'Skips data masking for future requests from this key only. Historical masking dashboard records are not removed.'
+                              )
+                            } else if (field.value === 'enabled') {
+                              effectiveHint = t(
+                                'Always subject to data masking when global masking is enabled, even if "All API keys" is off.'
+                              )
+                            } else if (globalMaskingMode === 'off') {
+                              effectiveHint = t(
+                                'Effective state: global data masking is currently off.'
+                              )
+                            } else if (globalMaskingAllTokens === true) {
+                              effectiveHint = t(
+                                'Effective state: covered by the global "All API keys" data masking policy.'
+                              )
+                            } else if (globalMaskingAllTokens === false) {
+                              effectiveHint = t(
+                                'Effective state: not covered while global "All API keys" is off.'
+                              )
+                            }
+                            return (
+                              <FormItem className='border-border/70 bg-background/60 flex flex-col gap-2 rounded-lg border px-3 py-2.5'>
+                                <div className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
+                                  <div className='flex flex-col gap-0.5'>
+                                    <FormLabel className='text-sm'>
+                                      {t('Data masking')}
+                                    </FormLabel>
+                                    <FormDescription className='text-xs'>
+                                      {effectiveHint}
+                                    </FormDescription>
+                                  </div>
+                                  <Select
+                                    items={modeItems}
+                                    value={field.value}
+                                    onValueChange={(value) => {
+                                      if (
+                                        value === 'inherit' ||
+                                        value === 'enabled' ||
+                                        value === 'exempt'
+                                      ) {
+                                        field.onChange(value)
+                                      }
+                                    }}
+                                  >
+                                    <FormControl>
+                                      <SelectTrigger
+                                        className='w-full sm:w-48'
+                                        aria-label={t('Data masking')}
+                                      >
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                    </FormControl>
+                                    <SelectContent alignItemWithTrigger={false}>
+                                      <SelectGroup>
+                                        {modeItems.map((item) => (
+                                          <SelectItem
+                                            key={item.value}
+                                            value={item.value}
+                                          >
+                                            {item.label}
+                                          </SelectItem>
+                                        ))}
+                                      </SelectGroup>
+                                    </SelectContent>
+                                  </Select>
+                                </div>
+                              </FormItem>
+                            )
+                          }}
+                        />
+                      </>
+                    )}
+
                     <FormField
                       control={form.control}
                       name='allow_user_quota_query'
@@ -794,6 +989,38 @@ export function ApiKeysMutateDrawer({
           </Button>
         </SheetFooter>
       </SheetContent>
+      <AlertDialog
+        open={retentionConfirmOpen}
+        onOpenChange={setRetentionConfirmOpen}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t('Stop retaining full input and output?')}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t(
+                'Future requests from this API key will still record usage, billing, and error metadata, but full request and response payloads will not be retained. Historical payloads are not deleted, and payloads skipped during this period cannot be recovered.'
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
+            <AlertDialogAction
+              type='button'
+              variant='destructive'
+              onClick={() => {
+                form.setValue('retain_payload', false, {
+                  shouldDirty: true,
+                })
+                setRetentionConfirmOpen(false)
+              }}
+            >
+              {t('Disable payload retention')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Sheet>
   )
 }

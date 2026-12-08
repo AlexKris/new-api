@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"math"
 	"math/rand"
 	"net/http"
@@ -338,6 +339,10 @@ func (s *recordingBillingSettler) Reserve(targetQuota int) error {
 		s.preConsumedQuota = targetQuota
 	}
 	return nil
+}
+
+func (*recordingBillingSettler) ReserveStreamingQuota(int) error {
+	return errors.New("unexpected streaming reservation in tiered billing fixture")
 }
 
 func (s *recordingBillingSettler) ReserveBeforeSubmit(targetQuota int) error {

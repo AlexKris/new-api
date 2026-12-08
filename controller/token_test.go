@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -37,13 +38,18 @@ type tokenAPIResponse struct {
 
 type tokenPageResponse struct {
 	Items []tokenResponseItem `json:"items"`
+	Total int                 `json:"total"`
 }
 
 type tokenResponseItem struct {
-	ID     int    `json:"id"`
-	Name   string `json:"name"`
-	Key    string `json:"key"`
-	Status int    `json:"status"`
+	ID                      int    `json:"id"`
+	UserID                  int    `json:"user_id"`
+	Name                    string `json:"name"`
+	Key                     string `json:"key"`
+	Status                  int    `json:"status"`
+	Group                   string `json:"group"`
+	Quota                   int    `json:"remain_quota"`
+	DisablePayloadRetention *bool  `json:"disable_payload_retention"`
 }
 
 type tokenKeyResponse struct {
@@ -117,6 +123,15 @@ func setupTokenControllerTestDB(t *testing.T) *gorm.DB {
 
 	db := openTokenControllerTestDB(t)
 	migrateTokenControllerTestDB(t, db)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.GroupManagerScope{}, &model.Log{}, &model.AuditLog{}))
+	require.NoError(t, db.Create(&model.User{
+		Id:          1,
+		Username:    "token-controller-user",
+		Status:      common.UserStatusEnabled,
+		Role:        common.RoleCommonUser,
+		Group:       "default",
+		AuthVersion: 1,
+	}).Error)
 	return db
 }
 
@@ -210,6 +225,7 @@ func newAuthenticatedContext(t *testing.T, method string, target string, body an
 		ctx.Request.Header.Set("Content-Type", "application/json")
 	}
 	ctx.Set("id", userID)
+	common.SetContextKey(ctx, constant.ContextKeyTokenManagementScope, model.UserTokenScope(userID))
 	return ctx, recorder
 }
 
@@ -494,6 +510,99 @@ func TestSearchTokensMasksKeyInResponse(t *testing.T) {
 	}
 }
 
+func TestSearchTokensMatchesNameSubstringAndEscapesWildcards(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	alpha := seedToken(t, db, 1, "project-alpha-100%-production", "suba1234mnop5678")
+	seedToken(t, db, 1, "project-alpha-1000-production", "subb1234mnop5678")
+	seedToken(t, db, 1, "project-beta-production", "subc1234mnop5678")
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/search?keyword=alpha-100%25&p=1&size=10", nil, 1)
+	SearchTokens(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.True(t, response.Success, response.Message)
+	var page tokenPageResponse
+	require.NoError(t, common.Unmarshal(response.Data, &page))
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, alpha.Id, page.Items[0].ID)
+}
+
+func TestGetAllTokensAppliesServerFiltersAndStableSorting(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	defaultToken := seedToken(t, db, 1, "default-token", "filtera1234mnop56")
+	highQuota := seedToken(t, db, 1, "vip-high", "filterb1234mnop56")
+	lowQuota := seedToken(t, db, 1, "vip-low", "filterc1234mnop56")
+	disabled := seedToken(t, db, 1, "vip-disabled", "filterd1234mnop56")
+
+	require.NoError(t, db.Model(defaultToken).Updates(map[string]any{"group": "", "remain_quota": 20}).Error)
+	require.NoError(t, db.Model(highQuota).Updates(map[string]any{"group": "vip", "remain_quota": 50}).Error)
+	require.NoError(t, db.Model(lowQuota).Updates(map[string]any{"group": "vip", "remain_quota": 10}).Error)
+	require.NoError(t, db.Model(disabled).Updates(map[string]any{"group": "vip", "remain_quota": 100, "status": common.TokenStatusDisabled}).Error)
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/?p=1&size=10&group=vip&status=1&sort_by=quota&sort_order=desc", nil, 1)
+	GetAllTokens(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.True(t, response.Success, response.Message)
+	var page tokenPageResponse
+	require.NoError(t, common.Unmarshal(response.Data, &page))
+	assert.Equal(t, 2, page.Total)
+	require.Len(t, page.Items, 2)
+	assert.Equal(t, highQuota.Id, page.Items[0].ID)
+	assert.Equal(t, lowQuota.Id, page.Items[1].ID)
+}
+
+func TestGetAllTokensSupportsDefaultGroupSentinel(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	defaultToken := seedToken(t, db, 1, "default-token", "default1234mnop567")
+	seedToken(t, db, 1, "vip-token", "viptoken1234mnop56")
+	require.NoError(t, db.Model(defaultToken).Update("group", "").Error)
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/?p=1&size=10&group=__default__", nil, 1)
+	GetAllTokens(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.True(t, response.Success, response.Message)
+	var page tokenPageResponse
+	require.NoError(t, common.Unmarshal(response.Data, &page))
+	require.Len(t, page.Items, 1)
+	assert.Equal(t, defaultToken.Id, page.Items[0].ID)
+}
+
+func TestGetTokenGroupCountsRespectsStatusFilter(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	defaultToken := seedToken(t, db, 1, "default-token", "counta1234mnop5678")
+	seedToken(t, db, 1, "vip-token", "countb1234mnop5678")
+	disabled := seedToken(t, db, 1, "vip-disabled", "countc1234mnop5678")
+	require.NoError(t, db.Model(defaultToken).Update("group", "").Error)
+	require.NoError(t, db.Model(&model.Token{}).Where("name IN ?", []string{"vip-token", "vip-disabled"}).Update("group", "vip").Error)
+	require.NoError(t, db.Model(disabled).Update("status", common.TokenStatusDisabled).Error)
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/group_counts?status=1", nil, 1)
+	GetTokenGroupCounts(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.True(t, response.Success, response.Message)
+	var counts []model.TokenGroupCount
+	require.NoError(t, common.Unmarshal(response.Data, &counts))
+	require.Len(t, counts, 2)
+	countByGroup := make(map[string]int64, len(counts))
+	for _, count := range counts {
+		countByGroup[count.Group] = count.Count
+	}
+	assert.EqualValues(t, 1, countByGroup[""])
+	assert.EqualValues(t, 1, countByGroup["vip"])
+}
+
+func TestGetAllTokensRejectsInvalidStatus(t *testing.T) {
+	setupTokenControllerTestDB(t)
+	ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/?status=enabled", nil, 1)
+	GetAllTokens(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	assert.False(t, response.Success)
+}
+
 func TestGetTokenMasksKeyInResponse(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	token := seedToken(t, db, 1, "detail-token", "qrst1234uvwx5678")
@@ -589,6 +698,87 @@ func TestGetTokenKeyRequiresOwnershipAndReturnsFullKey(t *testing.T) {
 	}
 }
 
+func TestRootTokenScopeListsAndReadsOtherUsersTokens(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	rootToken := seedToken(t, db, 1, "root-token", "root-token-key")
+	otherToken := seedToken(t, db, 2, "other-token", "other-token-key")
+	require.NoError(t, db.Model(otherToken).Update("disable_payload_retention", true).Error)
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/token/?p=1&size=10", nil, 1)
+	ctx.Set("role", common.RoleRootUser)
+	common.SetContextKey(ctx, constant.ContextKeyTokenManagementScope, model.AllUserTokenScope())
+	GetAllTokens(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.True(t, response.Success, response.Message)
+	var page tokenPageResponse
+	require.NoError(t, common.Unmarshal(response.Data, &page))
+	require.Len(t, page.Items, 2)
+	ids := []int{page.Items[0].ID, page.Items[1].ID}
+	assert.ElementsMatch(t, []int{rootToken.Id, otherToken.Id}, ids)
+	for _, item := range page.Items {
+		require.NotNil(t, item.DisablePayloadRetention)
+		if item.ID == otherToken.Id {
+			assert.True(t, *item.DisablePayloadRetention)
+			assert.Equal(t, 2, item.UserID)
+		}
+	}
+
+	keyCtx, keyRecorder := newAuthenticatedContext(t, http.MethodPost, "/api/token/key", nil, 1)
+	keyCtx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(otherToken.Id)}}
+	keyCtx.Set("role", common.RoleRootUser)
+	common.SetContextKey(keyCtx, constant.ContextKeyTokenManagementScope, model.AllUserTokenScope())
+	GetTokenKey(keyCtx)
+	keyResponse := decodeAPIResponse(t, keyRecorder)
+	require.True(t, keyResponse.Success, keyResponse.Message)
+	var keyData tokenKeyResponse
+	require.NoError(t, common.Unmarshal(keyResponse.Data, &keyData))
+	assert.Equal(t, otherToken.GetFullKey(), keyData.Key)
+}
+
+func TestRootUpdateOtherUserTokenPreservesOwner(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	token := seedToken(t, db, 2, "before-root-edit", "root-edit-other-key")
+	body := map[string]any{
+		"id": token.Id, "name": "after-root-edit", "expired_time": -1,
+		"remain_quota": 100, "unlimited_quota": true, "model_limits_enabled": false,
+		"model_limits": "", "group": "default", "cross_group_retry": false,
+		"disable_payload_retention": true,
+	}
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPut, "/api/token/", body, 1)
+	ctx.Set("role", common.RoleRootUser)
+	common.SetContextKey(ctx, constant.ContextKeyTokenManagementScope, model.AllUserTokenScope())
+	UpdateToken(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.True(t, response.Success, response.Message)
+	var updated model.Token
+	require.NoError(t, db.First(&updated, token.Id).Error)
+	assert.Equal(t, 2, updated.UserId)
+	assert.Equal(t, "after-root-edit", updated.Name)
+	assert.True(t, updated.DisablePayloadRetention)
+}
+
+func TestRootBatchDeleteOtherUserTokensReturnsExactCount(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	first := seedToken(t, db, 2, "root-batch-one", "root-batch-one-key")
+	second := seedToken(t, db, 3, "root-batch-two", "root-batch-two-key")
+	body := TokenBatch{Ids: []int{first.Id, second.Id}}
+	ctx, recorder := newAuthenticatedContext(t, http.MethodDelete, "/api/token/batch", body, 1)
+	ctx.Set("role", common.RoleRootUser)
+	common.SetContextKey(ctx, constant.ContextKeyTokenManagementScope, model.AllUserTokenScope())
+	DeleteTokenBatch(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	require.True(t, response.Success, response.Message)
+	var count int
+	require.NoError(t, common.Unmarshal(response.Data, &count))
+	assert.Equal(t, 2, count)
+	var remaining int64
+	require.NoError(t, db.Model(&model.Token{}).Where("id IN ?", []int{first.Id, second.Id}).Count(&remaining).Error)
+	assert.Zero(t, remaining)
+}
+
 func TestTokenAllowUserQuotaQueryOnCreateAndUpdate(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -597,8 +787,8 @@ func TestTokenAllowUserQuotaQueryOnCreateAndUpdate(t *testing.T) {
 		field  any   // nil omits allow_user_quota_query from the request
 		want   bool
 	}{
-		{name: "create without the field turns it on", target: "/api/token/", want: true},
-		{name: "create with false keeps it off", target: "/api/token/", field: false},
+		{name: "create without the field keeps it off", target: "/api/token/"},
+		{name: "create with true turns it on", target: "/api/token/", field: true, want: true},
 		{name: "update without the field keeps it on", target: "/api/token/", stored: common.GetPointer(true), want: true},
 		{name: "update without the field keeps it off", target: "/api/token/", stored: common.GetPointer(false)},
 		{name: "update turns it off", target: "/api/token/", stored: common.GetPointer(true), field: false},
@@ -736,7 +926,7 @@ func TestAPITokenAuditDatabaseMatrix(t *testing.T) {
 				db, _ := newAuditTestDatabase(t, database.name, dsn)
 				model.DB = db
 				common.SetDatabaseTypes(database.typ, database.typ)
-				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}))
+				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}, &model.GroupManagerScope{}))
 				// Initialize production column quoting as well as the existing audit table.
 				require.NoError(t, model.InitLogDB())
 				if separateLog {
@@ -775,7 +965,7 @@ func verifyAPITokenAudit(t *testing.T) {
 	require.NoError(t, err)
 	router := gin.New()
 	router.Use(middleware.RequestId(), middleware.AccessTokenAudit())
-	tokenRoutes := router.Group("/api/token", middleware.UserAuth(), middleware.TokenOperationAudit())
+	tokenRoutes := router.Group("/api/token", middleware.UserAuth(), middleware.TokenManagementAuth(), middleware.TokenOperationAudit())
 	tokenRoutes.POST("/", AddToken)
 	tokenRoutes.PUT("/", UpdateToken)
 	tokenRoutes.DELETE("/:id", DeleteToken)
@@ -822,10 +1012,10 @@ func verifyAPITokenAudit(t *testing.T) {
 		{name: "PAT key view", method: "POST", path: "/$id/key", action: "token.key_view", success: true, params: `{"id":$id,"name":"owned"}`, usePAT: true},
 		{name: "foreign key view", method: "POST", path: "/$other/key", action: "token.key_view", params: `{"id":$other}`},
 		{name: "rate limited key view", method: "POST", path: "/$id/key", action: "token.key_view", params: `{"id":$id}`, rateLimit: true},
-		{name: "batch delete partial and duplicate", method: "POST", path: "/batch", body: `{"ids":[$id,$id,$other,999999]}`, action: "token.delete_batch", success: true, params: `{"requested_ids":[$id,$id,$other,999999],"total":4,"count":1}`},
+		{name: "batch delete partial and duplicate is rejected", method: "POST", path: "/batch", body: `{"ids":[$id,$id,$other,999999]}`, action: "token.delete_batch", params: `{"requested_ids":[$id,$id,$other,999999],"total":4}`},
 		{name: "empty batch delete", method: "POST", path: "/batch", body: `{"ids":[]}`, action: "token.delete_batch", params: `{"requested_ids":[],"total":0}`},
-		{name: "batch keys partial and duplicate", method: "POST", path: "/batch/keys", body: `{"ids":[$id,$id,$other,999999]}`, action: "token.key_view_batch", success: true, params: `{"requested_ids":[$id,$id,$other,999999],"total":4,"count":1,"returned_ids":[$id]}`},
-		{name: "batch keys no matches", method: "POST", path: "/batch/keys", body: `{"ids":[$other,999999]}`, action: "token.key_view_batch", success: true, params: `{"requested_ids":[$other,999999],"total":2,"count":0,"returned_ids":[]}`},
+		{name: "batch keys partial and duplicate", method: "POST", path: "/batch/keys", body: `{"ids":[$id,$id,$other,999999]}`, action: "token.key_view_batch", params: `{"requested_ids":[$id,$id,$other,999999],"total":4}`},
+		{name: "batch keys no matches", method: "POST", path: "/batch/keys", body: `{"ids":[$other,999999]}`, action: "token.key_view_batch", params: `{"requested_ids":[$other,999999],"total":2}`},
 		{name: "empty batch keys", method: "POST", path: "/batch/keys", body: `{"ids":[]}`, action: "token.key_view_batch", params: `{"requested_ids":[],"total":0}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -967,13 +1157,8 @@ func verifyAPITokenAudit(t *testing.T) {
 			assert.Equal(t, ids[:100], params.IDs)
 			assert.True(t, params.Truncated)
 			assert.Equal(t, 101, params.Total)
-			assert.Equal(t, path == "/api/token/batch", event.Success)
-			if event.Success {
-				require.NotNil(t, params.Count)
-				assert.Zero(t, *params.Count)
-			} else {
-				assert.Nil(t, params.Count)
-			}
+			assert.False(t, event.Success)
+			assert.Nil(t, params.Count)
 		}
 	})
 

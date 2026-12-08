@@ -4,9 +4,14 @@
 .vscode
 .gitignore
 Makefile
+*.tar.gz
 docs
+scripts
+usage_reports
 .eslintcache
 .gocache
 /web/node_modules
 /web/dist
+/web/*/node_modules
+/web/*/dist
 !THIRD-PARTY-LICENSES.md

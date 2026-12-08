@@ -44,10 +44,15 @@ import { useMediaQuery } from '@/hooks'
 import { getUserGroups } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
-import { LOG_TYPE_ALL_VALUE, LOG_TYPE_FILTERS } from '../constants'
+import {
+  LOG_DATA_MASKING_ALL_VALUE,
+  LOG_DATA_MASKING_FILTERS,
+  LOG_TYPE_ALL_VALUE,
+  LOG_TYPE_FILTERS,
+} from '../constants'
 import { buildSearchParams } from '../lib/filter'
 import { getDefaultTimeRange } from '../lib/utils'
-import type { CommonLogFilters } from '../types'
+import type { CommonLogFilters, LogDataMaskingFilter } from '../types'
 import { CommonLogsStats } from './common-logs-stats'
 import { CompactDateTimeRangePicker } from './compact-date-time-range-picker'
 import { ExportLogsDialog } from './dialogs/export-logs-dialog'
@@ -64,6 +69,17 @@ type LogTypeValue = (typeof LOG_TYPE_FILTERS)[number]['value']
 const logTypeValueSet = new Set<string>(
   LOG_TYPE_FILTERS.map((type) => type.value)
 )
+
+const logDataMaskingFilterSet = new Set<string>([
+  'hit',
+  'replaced',
+  'incomplete',
+  'clean',
+])
+
+function isLogDataMaskingFilter(value: unknown): value is LogDataMaskingFilter {
+  return typeof value === 'string' && logDataMaskingFilterSet.has(value)
+}
 
 type CommonLogDraft = {
   sourceKey: string
@@ -84,18 +100,7 @@ function getLogTypeValue(value: unknown): LogTypeValue {
     : LOG_TYPE_ALL_VALUE
 }
 
-function buildSearchSourceKey(values: {
-  startTime?: unknown
-  endTime?: unknown
-  channel?: unknown
-  model?: unknown
-  token?: unknown
-  group?: unknown
-  username?: unknown
-  requestId?: unknown
-  upstreamRequestId?: unknown
-  type?: unknown
-}) {
+function buildSearchSourceKey(values: Record<string, unknown>) {
   return [
     values.startTime,
     values.endTime,
@@ -107,6 +112,7 @@ function buildSearchSourceKey(values: {
     values.requestId,
     values.upstreamRequestId,
     Array.isArray(values.type) ? values.type.join(',') : values.type,
+    values.dataMasking,
   ]
     .map((value) => String(value ?? ''))
     .join('\u001f')
@@ -159,6 +165,7 @@ export function CommonLogsFilterBar<TData>(
       requestId: searchParams.requestId,
       upstreamRequestId: searchParams.upstreamRequestId,
       type: searchParams.type,
+      dataMasking: isAdmin ? searchParams.dataMasking : undefined,
     }
     const filters: CommonLogFilters = {
       startTime: searchParams.startTime
@@ -172,6 +179,10 @@ export function CommonLogsFilterBar<TData>(
       username: searchParams.username || undefined,
       requestId: searchParams.requestId || undefined,
       upstreamRequestId: searchParams.upstreamRequestId || undefined,
+      dataMasking:
+        isAdmin && isLogDataMaskingFilter(searchParams.dataMasking)
+          ? searchParams.dataMasking
+          : undefined,
     }
     return {
       sourceKey: buildSearchSourceKey(sourceValues),
@@ -179,6 +190,7 @@ export function CommonLogsFilterBar<TData>(
       logType: getLogTypeValue(searchParams.type),
     }
   }, [
+    isAdmin,
     searchParams.startTime,
     searchParams.endTime,
     searchParams.channel,
@@ -189,6 +201,7 @@ export function CommonLogsFilterBar<TData>(
     searchParams.requestId,
     searchParams.upstreamRequestId,
     searchParams.type,
+    searchParams.dataMasking,
   ])
   const [draft, setDraft] = useState<CommonLogDraft>(() => searchState)
   const activeDraft =
@@ -214,19 +227,39 @@ export function CommonLogsFilterBar<TData>(
   const handleApply = useCallback(
     (nextFilters: CommonLogFilters = filters) => {
       const filterParams = buildSearchParams(nextFilters, 'common')
+      const nextSearch: Record<string, unknown> = {
+        ...filterParams,
+        type: [logType],
+        page: 1,
+      }
+      const nextSourceKey = buildSearchSourceKey(
+        isAdmin ? nextSearch : { ...nextSearch, dataMasking: undefined }
+      )
+      const pageUnchanged = (searchParams.page ?? 1) === 1
+      setDraft({
+        sourceKey: nextSourceKey,
+        filters: nextFilters,
+        logType,
+      })
       navigate({
         to: '/usage-logs/$section',
         params: { section: 'common' },
-        search: {
-          ...filterParams,
-          type: [logType],
-          page: 1,
-        },
+        search: nextSearch,
       })
-      queryClient.invalidateQueries({ queryKey: ['logs'] })
-      queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
+      if (nextSourceKey === searchState.sourceKey && pageUnchanged) {
+        queryClient.invalidateQueries({ queryKey: ['logs'] })
+        queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
+      }
     },
-    [filters, logType, navigate, queryClient]
+    [
+      filters,
+      isAdmin,
+      logType,
+      navigate,
+      queryClient,
+      searchParams.page,
+      searchState.sourceKey,
+    ]
   )
 
   const handleReset = useCallback(() => {
@@ -237,8 +270,10 @@ export function CommonLogsFilterBar<TData>(
       startTime: start.getTime(),
       endTime: end.getTime(),
     }
+    const nextSourceKey = buildSearchSourceKey(resetSearch)
+    const pageUnchanged = (searchParams.page ?? 1) === 1
     setDraft({
-      sourceKey: buildSearchSourceKey(resetSearch),
+      sourceKey: nextSourceKey,
       filters: resetFilters,
       logType: LOG_TYPE_ALL_VALUE,
     })
@@ -251,9 +286,11 @@ export function CommonLogsFilterBar<TData>(
         ...resetSearch,
       },
     })
-    queryClient.invalidateQueries({ queryKey: ['logs'] })
-    queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
-  }, [navigate, queryClient])
+    if (nextSourceKey === searchState.sourceKey && pageUnchanged) {
+      queryClient.invalidateQueries({ queryKey: ['logs'] })
+      queryClient.invalidateQueries({ queryKey: ['usage-logs-stats'] })
+    }
+  }, [navigate, queryClient, searchParams.page, searchState.sourceKey])
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -270,8 +307,13 @@ export function CommonLogsFilterBar<TData>(
     !!filters.upstreamRequestId
 
   const hasTypeFilter = logType !== LOG_TYPE_ALL_VALUE
+  const hasDataMaskingFilter = isAdmin && !!filters.dataMasking
   const hasAdditionalFilters =
-    !!filters.model || !!filters.group || hasTypeFilter || hasExpandedFilters
+    !!filters.model ||
+    !!filters.group ||
+    hasTypeFilter ||
+    hasDataMaskingFilter ||
+    hasExpandedFilters
 
   const expandedFilterCount = [
     filters.token,
@@ -295,6 +337,19 @@ export function CommonLogsFilterBar<TData>(
   const selectedLogType = logTypeItems.find((type) => type.value === logType)
   const deprecatedTypeDescription = t(
     'Only used to find historical logs. New records are available in Audit Logs.'
+  )
+  const dataMaskingItems = useMemo(
+    () =>
+      LOG_DATA_MASKING_FILTERS.map((item) => ({
+        value: item.value,
+        label: t(item.label),
+      })),
+    [t]
+  )
+  const activeDataMaskingValue =
+    filters.dataMasking ?? LOG_DATA_MASKING_ALL_VALUE
+  const selectedDataMasking = dataMaskingItems.find(
+    (item) => item.value === activeDataMaskingValue
   )
 
   const statsBar = <CommonLogsStats />
@@ -433,6 +488,40 @@ export function CommonLogsFilterBar<TData>(
       </Select>
     </LogsFilterField>
   )
+  const dataMaskingFilter = isAdmin ? (
+    <LogsFilterField>
+      <Select
+        items={dataMaskingItems}
+        value={activeDataMaskingValue}
+        onValueChange={(value) => {
+          handleChange(
+            'dataMasking',
+            isLogDataMaskingFilter(value) ? value : undefined
+          )
+        }}
+      >
+        <SelectTrigger aria-label={t('Data masking')}>
+          <SelectValue className='min-w-0'>
+            <span className='truncate'>
+              {selectedDataMasking?.label ?? t('All data masking')}
+            </span>
+          </SelectValue>
+        </SelectTrigger>
+        <SelectContent
+          alignItemWithTrigger={false}
+          className='max-w-[calc(100vw-2rem)] min-w-52'
+        >
+          <SelectGroup>
+            {LOG_DATA_MASKING_FILTERS.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {t(item.label)}
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+    </LogsFilterField>
+  ) : null
   const advancedFilters = (
     <>
       <LogsFilterField>
@@ -497,6 +586,7 @@ export function CommonLogsFilterBar<TData>(
           {modelFilter}
           {groupFilter}
           {typeFilter}
+          {dataMaskingFilter}
         </>
       }
       advancedFilters={advancedFilters}
@@ -506,12 +596,17 @@ export function CommonLogsFilterBar<TData>(
           {modelFilter}
           {groupFilter}
           {typeFilter}
+          {dataMaskingFilter}
           {advancedFilters}
         </>
       }
       mobileFilterCount={
-        [filters.model, filters.group, hasTypeFilter].filter(Boolean).length +
-        expandedFilterCount
+        [
+          filters.model,
+          filters.group,
+          hasTypeFilter,
+          hasDataMaskingFilter,
+        ].filter(Boolean).length + expandedFilterCount
       }
       hasAdvancedActiveFilters={hasExpandedFilters}
       advancedFilterCount={expandedFilterCount}

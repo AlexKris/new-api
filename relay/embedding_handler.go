@@ -57,7 +57,11 @@ func EmbeddingHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		}
 	}
 
-	logger.LogDebug(c, "converted embedding request body: %s", jsonData)
+	if service.ShouldSuppressPlaintextLogs(c) {
+		logger.LogDebug(c, "converted embedding request body suppressed under data masking policy: bytes=%d", len(jsonData))
+	} else {
+		logger.LogDebug(c, "converted embedding request body: %s", jsonData)
+	}
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())

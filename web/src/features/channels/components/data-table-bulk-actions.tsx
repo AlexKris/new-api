@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import { type Table } from '@tanstack/react-table'
-import { Power, PowerOff, Tag, Trash2 } from 'lucide-react'
+import { Power, PowerOff, ShieldCheck, Tag, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -27,6 +27,14 @@ import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import {
   Tooltip,
   TooltipContent,
@@ -37,6 +45,7 @@ import {
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
+import { ROLE } from '@/lib/roles'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -45,8 +54,9 @@ import {
   handleBatchDisable,
   handleBatchEnable,
   handleBatchSetTag,
+  handleBatchUpdateDataMaskingPolicy,
 } from '../lib'
-import type { Channel } from '../types'
+import type { Channel, ChannelDataMaskingPolicy } from '../types'
 
 interface DataTableBulkActionsProps<TData> {
   table: Table<TData>
@@ -58,9 +68,14 @@ export function DataTableBulkActions<TData>({
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const [showTagDialog, setShowTagDialog] = useState(false)
+  const [showMaskingDialog, setShowMaskingDialog] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [tagValue, setTagValue] = useState('')
+  const [maskingPolicy, setMaskingPolicy] =
+    useState<ChannelDataMaskingPolicy>('unset')
+  const [updatingMasking, setUpdatingMasking] = useState(false)
   const currentUser = useAuthStore((s) => s.auth.user)
+  const isRoot = currentUser?.role === ROLE.SUPER_ADMIN
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
@@ -105,6 +120,30 @@ export function DataTableBulkActions<TData>({
       handleClearSelection()
     })
   }
+
+  const handleSetMaskingPolicy = async () => {
+    if (!isRoot || selectedIds.length === 0 || updatingMasking) return
+    setUpdatingMasking(true)
+    try {
+      await handleBatchUpdateDataMaskingPolicy(
+        selectedIds,
+        maskingPolicy,
+        queryClient,
+        () => {
+          setShowMaskingDialog(false)
+          handleClearSelection()
+        }
+      )
+    } finally {
+      setUpdatingMasking(false)
+    }
+  }
+
+  const maskingPolicyItems = [
+    { value: 'unset', label: t('Unset (protected by default)') },
+    { value: 'required', label: t('Required (force masking)') },
+    { value: 'trusted_plaintext', label: t('Trusted plaintext (root only)') },
+  ] as const
 
   return (
     <>
@@ -173,6 +212,31 @@ export function DataTableBulkActions<TData>({
             <p>{t('Set tag for selected channels')}</p>
           </TooltipContent>
         </Tooltip>
+
+        {isRoot && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant='outline'
+                  size='icon'
+                  onClick={() => setShowMaskingDialog(true)}
+                  className='size-8'
+                  aria-label={t('Set data masking policy for selected channels')}
+                  title={t('Set data masking policy for selected channels')}
+                />
+              }
+            >
+              <ShieldCheck className='text-emerald-600 dark:text-emerald-400' />
+              <span className='sr-only'>
+                {t('Set data masking policy for selected channels')}
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>
+              <p>{t('Set data masking policy for selected channels')}</p>
+            </TooltipContent>
+          </Tooltip>
+        )}
 
         <Tooltip>
           <TooltipTrigger
@@ -249,6 +313,73 @@ export function DataTableBulkActions<TData>({
               value={tagValue}
               onChange={(e) => setTagValue(e.target.value)}
             />
+          </div>
+        </div>
+      </Dialog>
+
+      {/* Data Masking Policy Dialog */}
+      <Dialog
+        open={showMaskingDialog}
+        onOpenChange={setShowMaskingDialog}
+        title={t('Data masking policy')}
+        description={t(
+          'Set the data masking policy for {{count}} selected channel(s). Only Trusted plaintext allows protected tokens to skip masking.',
+          { count: selectedIds.length }
+        )}
+        contentHeight='auto'
+        bodyClassName='space-y-4'
+        footer={
+          <>
+            <Button
+              variant='outline'
+              disabled={updatingMasking}
+              onClick={() => setShowMaskingDialog(false)}
+            >
+              {t('Cancel')}
+            </Button>
+            <Button
+              disabled={updatingMasking}
+              onClick={() => void handleSetMaskingPolicy()}
+            >
+              {updatingMasking ? t('Saving...') : t('Save changes')}
+            </Button>
+          </>
+        }
+      >
+        <div className='grid gap-4 py-4'>
+          <div className='grid gap-2'>
+            <Label htmlFor='channel-masking-policy'>
+              {t('Data masking policy')}
+            </Label>
+            <Select
+              items={maskingPolicyItems}
+              value={maskingPolicy}
+              onValueChange={(value) => {
+                if (
+                  value === 'unset' ||
+                  value === 'required' ||
+                  value === 'trusted_plaintext'
+                ) {
+                  setMaskingPolicy(value)
+                }
+              }}
+            >
+              <SelectTrigger
+                id='channel-masking-policy'
+                aria-label={t('Data masking policy')}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent alignItemWithTrigger={false}>
+                <SelectGroup>
+                  {maskingPolicyItems.map((item) => (
+                    <SelectItem key={item.value} value={item.value}>
+                      {item.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
           </div>
         </div>
       </Dialog>

@@ -18,6 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { createSectionRegistry } from '../utils/section-registry'
 import { ChannelHealthSection } from './channel-health-section'
+import { toDataMaskingFormValues } from './data-masking-form'
+import { DataMaskingSection } from './data-masking-section'
 import type { RequestPolicySettings } from './defaults'
 import { RequestChecksSection } from './request-checks-section'
 import { RoutingPolicySection } from './routing-section'
@@ -34,6 +36,13 @@ const POLICY_SECTIONS = [
           SensitiveWords: settings.SensitiveWords,
         }}
       />
+    ),
+  },
+  {
+    id: 'data-masking',
+    titleKey: 'Data masking',
+    build: (settings: RequestPolicySettings) => (
+      <DataMaskingSection defaultValues={toDataMaskingFormValues(settings)} />
     ),
   },
   {

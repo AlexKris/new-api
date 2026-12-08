@@ -8,6 +8,7 @@ type ActionDefinition struct {
 	Action         string   `json:"action"`
 	LabelKey       string   `json:"label_key"`
 	DescriptionKey string   `json:"description_key"`
+	RootOnly       bool     `json:"root_only,omitempty"`
 	DefaultRoles   []string `json:"-"`
 }
 
@@ -98,6 +99,20 @@ func isKnownPermission(permission Permission) bool {
 		for _, action := range resource.Actions {
 			if action.Action == permission.Action {
 				return true
+			}
+		}
+	}
+	return false
+}
+
+func isRootOnlyPermission(permission Permission) bool {
+	for _, resource := range registry {
+		if resource.Resource != permission.Resource {
+			continue
+		}
+		for _, action := range resource.Actions {
+			if action.Action == permission.Action {
+				return action.RootOnly
 			}
 		}
 	}

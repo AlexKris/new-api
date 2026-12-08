@@ -35,6 +35,7 @@ export const ADMIN_PERMISSION_ACTIONS = {
   WRITE: 'write',
   SENSITIVE_WRITE: 'sensitive_write',
   SECRET_VIEW: 'secret_view',
+  UPSTREAM_INVOKE: 'upstream_invoke',
   BIND: 'bind',
 } as const
 
@@ -49,6 +50,7 @@ export interface PermissionActionDef {
   action: string
   label_key: string
   description_key: string
+  root_only?: boolean
 }
 
 export interface PermissionResourceDef {
@@ -93,8 +95,9 @@ export function roleGrants(
   return catalog.roles.find((role) => role.key === roleKey)?.grants ?? {}
 }
 
-// normalizeAdminPermissions produces a full matrix for the catalog, filling any
-// value missing from `value` with the admin role's baseline grant.
+// normalizeAdminPermissions produces the assignable matrix for the catalog,
+// filling any missing value with the admin role's baseline grant. Root-only
+// actions are enforced by the backend and never submitted as user overrides.
 export function normalizeAdminPermissions(
   value: AdminPermissionMatrix | null | undefined,
   catalog: PermissionCatalog
@@ -104,6 +107,7 @@ export function normalizeAdminPermissions(
   for (const resource of catalog.resources) {
     const actions: Record<string, boolean> = {}
     for (const action of resource.actions) {
+      if (action.root_only) continue
       actions[action.action] =
         value?.[resource.resource]?.[action.action] ??
         baseline[resource.resource]?.[action.action] ??

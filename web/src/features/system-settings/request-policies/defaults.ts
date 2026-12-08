@@ -41,9 +41,42 @@ export type FilteringSettings = Pick<
   SecuritySettings,
   'CheckSensitiveEnabled' | 'CheckSensitiveOnPromptEnabled' | 'SensitiveWords'
 >
+// Keep in sync with service/datamask.Categories() on the server.
+export const DATA_MASKING_CATEGORIES = [
+  'secret_prefix',
+  'secret_keyword',
+  'password',
+  'private_key',
+  'jwt',
+  'connection_string',
+  'phone',
+  'id_card',
+  'bank_card',
+  'email',
+  'uscc',
+  'private_ip',
+  'dictionary',
+] as const
+export type DataMaskingCategory = (typeof DATA_MASKING_CATEGORIES)[number]
+export const DEFAULT_DATA_MASKING_REPLACE_CATEGORIES: readonly DataMaskingCategory[] =
+  DATA_MASKING_CATEGORIES.filter(
+    (category) =>
+      category !== 'private_ip' &&
+      category !== 'password' &&
+      category !== 'secret_keyword'
+  )
+export type DataMaskingSettings = {
+  'data_masking_setting.mode': 'off' | 'detect' | 'replace'
+  'data_masking_setting.all_tokens': boolean
+  'data_masking_setting.categories': string
+  'data_masking_setting.replace_categories': string
+  'data_masking_setting.max_body_bytes': number
+  'data_masking_setting.dictionary': string
+}
 export type RequestPolicySettings = RetrySettings &
   HealthSettings &
   FilteringSettings &
+  DataMaskingSettings &
   Pick<ChannelAffinitySettings, keyof ChannelAffinitySettings>
 
 export const defaultRequestPolicySettings: RequestPolicySettings = {
@@ -69,4 +102,51 @@ export const defaultRequestPolicySettings: RequestPolicySettings = {
   CheckSensitiveEnabled: false,
   CheckSensitiveOnPromptEnabled: false,
   SensitiveWords: '',
+  'data_masking_setting.mode': 'off',
+  'data_masking_setting.all_tokens': false,
+  'data_masking_setting.categories': JSON.stringify(
+    DEFAULT_DATA_MASKING_REPLACE_CATEGORIES
+  ),
+  'data_masking_setting.replace_categories': JSON.stringify(
+    DEFAULT_DATA_MASKING_REPLACE_CATEGORIES
+  ),
+  'data_masking_setting.max_body_bytes': 2097152,
+  'data_masking_setting.dictionary': '[]',
+}
+
+// Labels are looked up at render time; the keys are registered in
+// src/i18n/static-keys.ts.
+export const DATA_MASKING_LABEL_KEYS: Record<DataMaskingCategory, string> = {
+  secret_prefix: 'Secret key prefixes',
+  secret_keyword: 'Secret keywords',
+  password: 'Passwords',
+  private_key: 'Private keys',
+  jwt: 'JWT tokens',
+  connection_string: 'Connection strings',
+  phone: 'Phone numbers (mainland China)',
+  id_card: 'ID card numbers (mainland China)',
+  bank_card: 'Bank card numbers',
+  email: 'Email addresses',
+  uscc: 'Unified social credit codes',
+  private_ip: 'Private IP addresses',
+  dictionary: 'Dictionary words',
+}
+
+export const DATA_MASKING_PLACEHOLDER_EXAMPLES: Record<
+  DataMaskingCategory,
+  string
+> = {
+  secret_prefix: '[SECRET_a1b2c3d4]',
+  secret_keyword: '[SECRET_a1b2c3d4]',
+  password: '[SECRET_a1b2c3d4]',
+  private_key: '[SECRET_a1b2c3d4]',
+  jwt: '[SECRET_a1b2c3d4]',
+  connection_string: 'scheme://user:[SECRET_a1b2c3d4]@host',
+  phone: '[PHONE_a1b2c3d4]',
+  id_card: '[IDCARD_a1b2c3d4]',
+  bank_card: '[BANKCARD_a1b2c3d4]',
+  email: '[EMAIL_a1b2c3d4]',
+  uscc: '[USCC_a1b2c3d4]',
+  private_ip: '[HOST_a1b2c3d4]',
+  dictionary: '[ENTITY_a1b2c3d4]',
 }

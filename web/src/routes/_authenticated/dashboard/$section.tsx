@@ -23,6 +23,8 @@ import {
   DASHBOARD_SECTION_IDS,
   DASHBOARD_DEFAULT_SECTION,
 } from '@/features/dashboard/section-registry'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/dashboard/$section')({
   beforeLoad: ({ params }) => {
@@ -31,6 +33,26 @@ export const Route = createFileRoute('/_authenticated/dashboard/$section')({
       throw redirect({
         to: '/dashboard/$section',
         params: { section: DASHBOARD_DEFAULT_SECTION },
+      })
+    }
+    const user = useAuthStore.getState().auth.user
+    const isManagedGroupUser = user?.permissions?.managed_group_usage === true
+    if (isManagedGroupUser && params.section !== 'managed-groups') {
+      throw redirect({
+        to: '/dashboard/$section',
+        params: { section: 'managed-groups' },
+      })
+    }
+    if (!isManagedGroupUser && params.section === 'managed-groups') {
+      throw redirect({
+        to: '/dashboard/$section',
+        params: { section: DASHBOARD_DEFAULT_SECTION },
+      })
+    }
+    if (params.section === 'users' && (user?.role ?? 0) < ROLE.ADMIN) {
+      throw redirect({
+        to: '/dashboard/$section',
+        params: { section: 'models' },
       })
     }
   },

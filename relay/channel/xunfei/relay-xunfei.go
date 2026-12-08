@@ -5,17 +5,22 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relay/channel"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
@@ -128,11 +133,11 @@ func buildXunfeiAuthUrl(hostUrl string, apiKey, apiSecret string) string {
 	return callUrl
 }
 
-func xunfeiStreamHandler(c *gin.Context, textRequest dto.GeneralOpenAIRequest, appId string, apiSecret string, apiKey string) (*dto.Usage, *types.NewAPIError) {
+func xunfeiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, textRequest dto.GeneralOpenAIRequest, appId string, apiSecret string, apiKey string) (*dto.Usage, *types.NewAPIError) {
 	domain, authUrl := getXunfeiAuthUrl(c, apiKey, apiSecret, textRequest.Model)
-	dataChan, stopChan, err := xunfeiMakeRequest(textRequest, domain, authUrl, appId)
-	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed)
+	dataChan, stopChan, apiErr := xunfeiMakeRequest(c, info, textRequest, domain, authUrl, appId)
+	if apiErr != nil {
+		return nil, apiErr
 	}
 	helper.SetEventStreamHeaders(c)
 	var usage dto.Usage
@@ -158,11 +163,11 @@ func xunfeiStreamHandler(c *gin.Context, textRequest dto.GeneralOpenAIRequest, a
 	return &usage, nil
 }
 
-func xunfeiHandler(c *gin.Context, textRequest dto.GeneralOpenAIRequest, appId string, apiSecret string, apiKey string) (*dto.Usage, *types.NewAPIError) {
+func xunfeiHandler(c *gin.Context, info *relaycommon.RelayInfo, textRequest dto.GeneralOpenAIRequest, appId string, apiSecret string, apiKey string) (*dto.Usage, *types.NewAPIError) {
 	domain, authUrl := getXunfeiAuthUrl(c, apiKey, apiSecret, textRequest.Model)
-	dataChan, stopChan, err := xunfeiMakeRequest(textRequest, domain, authUrl, appId)
-	if err != nil {
-		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed)
+	dataChan, stopChan, apiErr := xunfeiMakeRequest(c, info, textRequest, domain, authUrl, appId)
+	if apiErr != nil {
+		return nil, apiErr
 	}
 	var usage dto.Usage
 	var content string
@@ -200,19 +205,59 @@ func xunfeiHandler(c *gin.Context, textRequest dto.GeneralOpenAIRequest, appId s
 	return &usage, nil
 }
 
-func xunfeiMakeRequest(textRequest dto.GeneralOpenAIRequest, domain, authUrl, appId string) (chan XunfeiChatResponse, chan bool, error) {
+type xunfeiWSConn interface {
+	WriteMessage(messageType int, data []byte) error
+	ReadMessage() (messageType int, p []byte, err error)
+	Close() error
+}
+
+var xunfeiDialFunc = func(authUrl string) (xunfeiWSConn, *http.Response, error) {
 	d := websocket.Dialer{
 		HandshakeTimeout: 5 * time.Second,
 	}
-	conn, resp, err := d.Dial(authUrl, nil)
-	if err != nil || resp.StatusCode != 101 {
-		return nil, nil, err
+	return d.Dial(authUrl, nil)
+}
+
+func xunfeiMakeRequest(c *gin.Context, info *relaycommon.RelayInfo, textRequest dto.GeneralOpenAIRequest, domain, authUrl, appId string) (chan XunfeiChatResponse, chan bool, *types.NewAPIError) {
+	// Xunfei's custom WebSocket response handler does not implement placeholder
+	// unmasking; fail closed before any dial when mandatory protection applies.
+	if dec, ok := service.GetDataMaskingDecision(c); ok && dec != nil && dec.Mode == service.DataMaskingDecisionProtected {
+		service.SuppressRelayCallArchiveBodies(c)
+		return nil, nil, types.NewErrorWithStatusCode(
+			errors.New("xunfei websocket channel is not supported under mandatory data masking"),
+			types.ErrorCode("DATA_MASKING_UNSUPPORTED_PROTOCOL"),
+			http.StatusUnprocessableEntity,
+			types.ErrOptionWithSkipRetry(),
+		)
 	}
 
 	data := requestOpenAI2Xunfei(textRequest, appId, domain)
-	err = conn.WriteJSON(data)
+	payloadBytes, err := common.Marshal(data)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, types.NewError(err, types.ErrorCodeJsonMarshalFailed, types.ErrOptionWithSkipRetry())
+	}
+
+	// Enforce locked decision, authoritative channel policy, and final outbound
+	// payload verification strictly BEFORE dialing upstream.
+	if dmErr := channel.VerifyOutboundDataMaskingBytes(c, info, payloadBytes); dmErr != nil {
+		return nil, nil, dmErr
+	}
+
+	conn, resp, err := xunfeiDialFunc(authUrl)
+	if err != nil || (resp != nil && resp.StatusCode != http.StatusSwitchingProtocols) {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if err == nil {
+			err = fmt.Errorf("xunfei websocket handshake failed with status %d", resp.StatusCode)
+		}
+		return nil, nil, types.NewError(err, types.ErrorCodeDoRequestFailed)
+	}
+
+	err = conn.WriteMessage(websocket.TextMessage, payloadBytes)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, types.NewError(err, types.ErrorCodeDoRequestFailed)
 	}
 
 	dataChan := make(chan XunfeiChatResponse)

@@ -78,6 +78,10 @@ const authClient = axios.create({
 
 const refreshRaceDelays = [80, 200, 500] as const
 let refreshPromise: Promise<RefreshOutcome> | null = null
+let refreshBackoff: {
+  until: number
+  response: AuthRefreshHTTPResponse
+} | null = null
 let authEpoch = 0
 
 class AuthRefreshSupersededError extends Error {
@@ -152,6 +156,7 @@ export function applyAuthBundle(
   synchronizeTabs = true
 ): void {
   const previousSID = useAuthStore.getState().auth.session?.sid
+  refreshBackoff = null
   authEpoch += 1
   useAuthStore.getState().auth.setBundle(bundle)
   if (synchronizeTabs && previousSID !== bundle.session.sid) {
@@ -276,6 +281,10 @@ export function createRefreshRunner(
 async function requestRefresh(
   expectedSID?: string
 ): Promise<AuthRefreshHTTPResponse> {
+  if (refreshBackoff && Date.now() < refreshBackoff.until) {
+    return refreshBackoff.response
+  }
+  const requestEpoch = authEpoch
   try {
     const response = await authClient.post(
       '/api/user/auth/refresh',
@@ -287,11 +296,29 @@ async function requestRefresh(
     return { status: response.status, data: response.data }
   } catch (error: unknown) {
     if (!axios.isAxiosError(error)) return { status: 0, error }
-    return {
+    const response: AuthRefreshHTTPResponse = {
       status: error.response?.status ?? 0,
       data: error.response?.data,
       error,
     }
+    if (response.status === 429 && requestEpoch === authEpoch) {
+      const retryAfter = error.response?.headers['retry-after']
+      const now = Date.now()
+      let delay = 60000
+      if (typeof retryAfter === 'string' && retryAfter.trim() !== '') {
+        const seconds = Number(retryAfter)
+        const retryAt = Date.parse(retryAfter)
+        if (Number.isFinite(seconds) && seconds >= 0) {
+          delay = Math.max(1000, seconds * 1000)
+        } else if (Number.isFinite(retryAt) && retryAt > now) {
+          delay = retryAt - now
+        }
+      }
+      // Keep route/bootstrap retries local during the server's cooldown.
+      // Do not clear credentials or schedule another network request here.
+      refreshBackoff = { until: now + delay, response }
+    }
+    return response
   }
 }
 

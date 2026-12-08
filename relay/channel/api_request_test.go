@@ -2,15 +2,34 @@ package channel
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	appconstant "github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestMain(m *testing.M) {
+	gin.SetMode(gin.TestMode)
+	os.Exit(m.Run())
+}
 
 func TestNewTaskAPIRequestInheritsClientCancellation(t *testing.T) {
 	recorder := httptest.NewRecorder()
@@ -28,7 +47,6 @@ func TestNewTaskAPIRequestInheritsClientCancellation(t *testing.T) {
 func TestProcessHeaderOverride_ChannelTestSkipsPassthroughRules(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -51,7 +69,6 @@ func TestProcessHeaderOverride_ChannelTestSkipsPassthroughRules(t *testing.T) {
 func TestProcessHeaderOverride_ChannelTestSkipsClientHeaderPlaceholder(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -75,7 +92,6 @@ func TestProcessHeaderOverride_ChannelTestSkipsClientHeaderPlaceholder(t *testin
 func TestProcessHeaderOverride_NonTestKeepsClientHeaderPlaceholder(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -98,7 +114,6 @@ func TestProcessHeaderOverride_NonTestKeepsClientHeaderPlaceholder(t *testing.T)
 func TestProcessHeaderOverride_RuntimeOverrideIsFinalHeaderMap(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -129,7 +144,6 @@ func TestProcessHeaderOverride_RuntimeOverrideIsFinalHeaderMap(t *testing.T) {
 func TestProcessHeaderOverride_PassthroughSkipsAcceptEncoding(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -156,7 +170,6 @@ func TestProcessHeaderOverride_PassthroughSkipsAcceptEncoding(t *testing.T) {
 func TestProcessHeaderOverride_PassHeadersTemplateSetsRuntimeHeaders(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
@@ -216,4 +229,117 @@ func TestToWebSocketURL(t *testing.T) {
 	} {
 		assert.Equal(t, want, toWebSocketURL(input), input)
 	}
+}
+
+type wsTestAdaptor struct {
+	url string
+}
+
+func (a *wsTestAdaptor) Init(*relaycommon.RelayInfo)                          {}
+func (a *wsTestAdaptor) GetRequestURL(*relaycommon.RelayInfo) (string, error) { return a.url, nil }
+func (a *wsTestAdaptor) SetupRequestHeader(*gin.Context, *http.Header, *relaycommon.RelayInfo) error {
+	return nil
+}
+func (a *wsTestAdaptor) ConvertOpenAIRequest(*gin.Context, *relaycommon.RelayInfo, *dto.GeneralOpenAIRequest) (any, error) {
+	return nil, nil
+}
+func (a *wsTestAdaptor) ConvertRerankRequest(*gin.Context, int, dto.RerankRequest) (any, error) {
+	return nil, nil
+}
+func (a *wsTestAdaptor) ConvertEmbeddingRequest(*gin.Context, *relaycommon.RelayInfo, dto.EmbeddingRequest) (any, error) {
+	return nil, nil
+}
+func (a *wsTestAdaptor) ConvertAudioRequest(*gin.Context, *relaycommon.RelayInfo, dto.AudioRequest) (io.Reader, error) {
+	return nil, nil
+}
+func (a *wsTestAdaptor) ConvertImageRequest(*gin.Context, *relaycommon.RelayInfo, dto.ImageRequest) (any, error) {
+	return nil, nil
+}
+func (a *wsTestAdaptor) ConvertOpenAIResponsesRequest(*gin.Context, *relaycommon.RelayInfo, dto.OpenAIResponsesRequest) (any, error) {
+	return nil, nil
+}
+func (a *wsTestAdaptor) DoRequest(*gin.Context, *relaycommon.RelayInfo, io.Reader) (any, error) {
+	return nil, nil
+}
+func (a *wsTestAdaptor) DoResponse(*gin.Context, *http.Response, *relaycommon.RelayInfo) (any, *types.NewAPIError) {
+	return nil, nil
+}
+func (a *wsTestAdaptor) GetModelList() []string { return nil }
+func (a *wsTestAdaptor) GetChannelName() string { return "ws-test" }
+func (a *wsTestAdaptor) ConvertClaudeRequest(*gin.Context, *relaycommon.RelayInfo, *dto.ClaudeRequest) (any, error) {
+	return nil, nil
+}
+func (a *wsTestAdaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dto.GeminiChatRequest) (any, error) {
+	return nil, nil
+}
+
+func TestDoWssRequestBlocksTrustedBranchWhenChannelPolicyDrifts(t *testing.T) {
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.Channel{}, &model.Ability{}))
+
+	prevDB := model.DB
+	model.DB = db
+	common.OptionMapRWMutex.Lock()
+	prevOptMap := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		_ = model.UpdateRequestPolicyOptions(map[string]string{
+			"data_masking_setting.mode":       operation_setting.DataMaskingModeOff,
+			"data_masking_setting.all_tokens": "false",
+		})
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = prevOptMap
+		common.OptionMapRWMutex.Unlock()
+		model.DB = prevDB
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{
+		"data_masking_setting.mode":               operation_setting.DataMaskingModeReplace,
+		"data_masking_setting.all_tokens":         "true",
+		"data_masking_setting.categories":         `["email","phone"]`,
+		"data_masking_setting.replace_categories": `["email","phone"]`,
+	}))
+
+	ch := &model.Channel{Name: "realtime-ch", Type: appconstant.ChannelTypeOpenAI, Key: "sk-rt", Group: "default", Models: "gpt-realtime", Status: common.ChannelStatusEnabled}
+	ch.SetSetting(dto.ChannelSettings{DataMaskingPolicy: dto.ChannelDataMaskingPolicyRequired, DataMaskingEnabled: true})
+	require.NoError(t, db.Create(ch).Error)
+
+	var dials atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dials.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+	common.SetContextKey(c, appconstant.ContextKeyChannelId, ch.Id)
+	common.SetContextKey(c, appconstant.ContextKeyDataMaskingDecision, &service.DataMaskingDecision{
+		Mode:          service.DataMaskingDecisionTrustedPlaintext,
+		PolicyVersion: model.CurrentRequestPolicy().Version,
+		GlobalMode:    operation_setting.DataMaskingModeReplace,
+		AllTokens:     true,
+		TokenMode:     model.TokenDataMaskingModeInherit,
+	})
+
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId:      ch.Id,
+			ChannelSetting: dto.ChannelSettings{DataMaskingPolicy: dto.ChannelDataMaskingPolicyTrustedPlaintext},
+		},
+	}
+	conn, dialErr := DoWssRequest(&wsTestAdaptor{url: srv.URL}, c, info, nil)
+	require.Nil(t, conn)
+	require.Error(t, dialErr)
+	var apiErr *types.NewAPIError
+	require.ErrorAs(t, dialErr, &apiErr)
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+	assert.Zero(t, dials.Load(), "Realtime/WS dial must NOT occur when channel policy drifted from trusted_plaintext")
 }

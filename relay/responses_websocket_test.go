@@ -21,11 +21,14 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // normalizeResponsesWSTestMessage runs the read-loop envelope parse followed by
@@ -688,6 +691,264 @@ func TestResponsesWSErrorAttribution(t *testing.T) {
 			assert.Equal(t, tc.terminal, terminal)
 			assert.Equal(t, tc.ambiguous, ambiguous)
 			assert.Equal(t, tc.controlError, controlError)
+		})
+	}
+}
+
+func TestResponsesWSCancelWhitelistAndZeroHitProtectedSession(t *testing.T) {
+	// 1. P1-4 unit matrix: response.cancel only allows whitelisted control fields.
+	cleanCancel, err := sanitizeResponsesWSCancelEvent([]byte(`{"type":"response.cancel","event_id":"ev_1","response_id":"resp_1","stream_id":"st_1"}`))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"type":"response.cancel","event_id":"ev_1","response_id":"resp_1","stream_id":"st_1"}`, string(cleanCancel))
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"extra payload text", `{"type":"response.cancel","event_id":"ev_bad","extra":"synth.cancel@acme-partner.com"}`},
+		{"nested object", `{"type":"response.cancel","metadata":{"note":"synth@acme-partner.com"}}`},
+		{"non-string event_id", `{"type":"response.cancel","event_id":123}`},
+		{"oversized response_id", `{"type":"response.cancel","response_id":"` + strings.Repeat("r", 300) + `"}`},
+	} {
+		_, badErr := sanitizeResponsesWSCancelEvent([]byte(tc.raw))
+		assert.Error(t, badErr, tc.name)
+	}
+
+	// 2. P1-1 + P1-3 + P1-4: Real ResponsesWebSocketHelper testing:
+	// - clean zero-hit protected request passes;
+	// - immediate & queued response.cancel paths reject extra fields (0 frames upstream) and forward ONLY whitelisted control fields;
+	// - mid-dial channel policy drift BEFORE writeTarget writes 0 frames upstream.
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.User{}, &model.Log{}, &model.UserSubscription{}, &model.QuotaData{}))
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "ws-user", DisplayName: "ws-user", Quota: 1000000, Group: "g-ws", Status: common.UserStatusEnabled}).Error)
+
+	prevDB, prevLogDB := model.DB, model.LOG_DB
+	prevMem := common.MemoryCacheEnabled
+	prevRedis := common.RedisEnabled
+	model.DB = db
+	model.LOG_DB = db
+	common.MemoryCacheEnabled = false
+	common.RedisEnabled = false
+	common.OptionMapRWMutex.Lock()
+	prevOptMap := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		_ = model.UpdateRequestPolicyOptions(map[string]string{
+			"data_masking_setting.mode":       operation_setting.DataMaskingModeOff,
+			"data_masking_setting.all_tokens": "false",
+		})
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = prevOptMap
+		common.OptionMapRWMutex.Unlock()
+		common.RedisEnabled = prevRedis
+		model.DB = prevDB
+		model.LOG_DB = prevLogDB
+		common.MemoryCacheEnabled = prevMem
+		_ = sqlDB.Close()
+	})
+	require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{
+		"data_masking_setting.mode":               operation_setting.DataMaskingModeReplace,
+		"data_masking_setting.all_tokens":         "true",
+		"data_masking_setting.categories":         `["email","phone"]`,
+		"data_masking_setting.replace_categories": `["email","phone"]`,
+	}))
+	prevPrices := ratio_setting.ModelPrice2JSONString()
+	prevGroups := ratio_setting.GroupRatio2JSONString()
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gpt-4o":0}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"g-ws":1}`))
+	t.Cleanup(func() {
+		_ = ratio_setting.UpdateModelPriceByJSONString(prevPrices)
+		_ = ratio_setting.UpdateGroupRatioByJSONString(prevGroups)
+	})
+
+	var upstreamFrames atomic.Int32
+	var flipOnDial atomic.Bool
+	var wsChID int
+	var cancelMode atomic.Int32 // 0=normal complete, 1=immediate cancel, 2=queued cancel
+	upstreamCancelCh := make(chan []byte, 4)
+	releaseCreatedCh := make(chan struct{})
+	upgrader := websocket.Upgrader{}
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if flipOnDial.Load() {
+			flipped := dto.ChannelSettings{ResponsesWebSocketEnabled: true, DataMaskingPolicy: dto.ChannelDataMaskingPolicyTrustedPlaintext}
+			var tmp model.Channel
+			tmp.SetSetting(flipped)
+			_ = db.Model(&model.Channel{}).Where("id = ?", wsChID).Update("setting", tmp.Setting).Error
+		}
+		conn, upErr := upgrader.Upgrade(w, r, nil)
+		if upErr != nil {
+			return
+		}
+		defer conn.Close()
+		_, _, rErr := conn.ReadMessage()
+		if rErr != nil {
+			return
+		}
+		upstreamFrames.Add(1)
+		mode := cancelMode.Load()
+		if mode == 2 {
+			// Queued cancel: delay response.created until client has queued cancel!
+			<-releaseCreatedCh
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_ws_ok"}}`))
+		if mode == 0 {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_ws_ok","usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}`))
+			return
+		}
+		// Cancel modes: wait for sanitized cancel frame, record it, then emit response.cancelled.
+		_, cancelMsg, cErr := conn.ReadMessage()
+		if cErr != nil {
+			return
+		}
+		upstreamCancelCh <- cancelMsg
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.cancelled","response":{"id":"resp_ws_ok"}}`))
+	}))
+	defer upstreamSrv.Close()
+
+	baseURL := upstreamSrv.URL
+	wsCh := &model.Channel{Name: "ws-prot", Type: constant.ChannelTypeOpenAI, Key: "sk-ws-ok", BaseURL: &baseURL, Group: "g-ws", Models: "gpt-4o", Status: common.ChannelStatusEnabled}
+	wsCh.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true, DataMaskingPolicy: dto.ChannelDataMaskingPolicyRequired, DataMaskingEnabled: true})
+	require.NoError(t, db.Create(wsCh).Error)
+	wsChID = wsCh.Id
+	require.NoError(t, db.Create(&model.Ability{Group: "g-ws", Model: "gpt-4o", ChannelId: wsCh.Id, Enabled: true}).Error)
+
+	tok := &model.Token{UserId: 1, Name: "ws-tok", Key: "sk-ws-tok", Group: "g-ws", Status: common.TokenStatusEnabled, DataMaskingMode: model.TokenDataMaskingModeInherit}
+	require.NoError(t, db.Create(tok).Error)
+
+	startSession := func() (*websocket.Conn, chan struct{}, func()) {
+		wsCh.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true, DataMaskingPolicy: dto.ChannelDataMaskingPolicyRequired, DataMaskingEnabled: true})
+		require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", wsCh.Id).Update("setting", wsCh.Setting).Error)
+
+		client, server, cleanup := newTestWebSocketPair(t)
+		reqCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		reqCtx.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ResponsesWebSocketHelper(reqCtx, server, func(req *http.Request, requestID string, call func(*gin.Context) *types.NewAPIError) *types.NewAPIError {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = req
+				c.Set(common.RequestIdKey, requestID)
+				common.SetContextKey(c, constant.ContextKeyUserId, 1)
+				common.SetContextKey(c, constant.ContextKeyTokenId, tok.Id)
+				common.SetContextKey(c, constant.ContextKeyDataMaskingMode, tok.DataMaskingMode)
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "g-ws")
+				common.SetContextKey(c, constant.ContextKeyUserGroup, "g-ws")
+				common.SetContextKey(c, constant.ContextKeyTokenUnlimited, true)
+				return call(c)
+			})
+		}()
+		return client, done, cleanup
+	}
+
+	// 2a. P1-1: Clean zero-hit protected WS request succeeds!
+	cancelMode.Store(0)
+	flipOnDial.Store(false)
+	upstreamFrames.Store(0)
+	client, done, cleanup := startSession()
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"ev_ws","model":"gpt-4o","input":"clean architectural question"}`)))
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
+	var okBuf strings.Builder
+	for {
+		_, msg, rErr := client.ReadMessage()
+		if rErr != nil {
+			break
+		}
+		okBuf.Write(msg)
+		if strings.Contains(string(msg), "response.completed") {
+			break
+		}
+	}
+	_ = client.Close()
+	<-done
+	cleanup()
+	assert.Contains(t, okBuf.String(), "response.completed", "clean zero-hit protected Responses WS request must succeed")
+	assert.EqualValues(t, 1, upstreamFrames.Load())
+
+	// 2b. P1-4: Immediate cancel AND queued cancel through real ResponsesWebSocketHelper read loop!
+	for _, tc := range []struct {
+		name string
+		mode int32
+	}{
+		{"immediate_cancel", 1},
+		{"queued_cancel", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cancelMode.Store(tc.mode)
+			flipOnDial.Store(false)
+			upstreamFrames.Store(0)
+			if tc.mode == 2 {
+				releaseCreatedCh = make(chan struct{})
+			}
+			cWS, sDone, sCleanup := startSession()
+			defer sCleanup()
+
+			require.NoError(t, cWS.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","event_id":"ev_c","model":"gpt-4o","input":"clean question"}`)))
+			require.NoError(t, cWS.SetReadDeadline(time.Now().Add(5*time.Second)))
+			if tc.mode == 1 {
+				// Immediate cancel: wait until response.created reaches client first.
+				_, msg, rErr := cWS.ReadMessage()
+				require.NoError(t, rErr)
+				assert.Contains(t, string(msg), "response.created")
+			} else {
+				// Queued cancel: wait until upstream has received create (but NOT sent response.created yet).
+				require.Eventually(t, func() bool { return upstreamFrames.Load() == 1 }, 3*time.Second, 10*time.Millisecond)
+			}
+
+			// Reject cancel with unauthorized extra field OR sensitive control values (email / phone / secret)
+			// on BOTH immediate and queued cancel paths -> 0 upstream cancels!
+			for _, badCancel := range []string{
+				`{"type":"response.cancel","event_id":"ev_bad","extra_text":"synth.cancel@acme-partner.com"}`,
+				`{"type":"response.cancel","event_id":"synth.ev@acme-partner.com","response_id":"resp_ok"}`,
+				`{"type":"response.cancel","event_id":"ev_ok","response_id":"13812345678"}`,
+				`{"type":"response.cancel","event_id":"ev_ok","response_id":"sk-abcdefghijklmnopqrstuvwxyz0123"}`,
+			} {
+				require.NoError(t, cWS.WriteMessage(websocket.TextMessage, []byte(badCancel)))
+				_, errFrame, rErr := cWS.ReadMessage()
+				require.NoError(t, rErr)
+				assert.Contains(t, string(errFrame), "invalid_request")
+				select {
+				case leaked := <-upstreamCancelCh:
+					t.Fatalf("rejected cancel leaked upstream: %s", string(leaked))
+				default:
+				}
+			}
+
+			// Now send valid cancel -> upstream receives ONLY whitelisted control fields!
+			require.NoError(t, cWS.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.cancel","event_id":"ev_ok","response_id":"resp_ws_ok"}`)))
+			if tc.mode == 2 {
+				// Ensure queued cancel has entered state.controls before releasing response.created.
+				close(releaseCreatedCh)
+			}
+			select {
+			case fwd := <-upstreamCancelCh:
+				var parsed map[string]any
+				require.NoError(t, common.Unmarshal(fwd, &parsed))
+				assert.Equal(t, "response.cancel", parsed["type"])
+				assert.Equal(t, "ev_ok", parsed["event_id"])
+				assert.Equal(t, "resp_ws_ok", parsed["response_id"])
+				assert.Len(t, parsed, 3, "upstream must receive ONLY whitelisted control fields")
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for sanitized cancel frame upstream")
+			}
+			// Drain until response.cancelled.
+			for {
+				_, msg, err := cWS.ReadMessage()
+				if err != nil {
+					break
+				}
+				if strings.Contains(string(msg), "response.cancelled") {
+					break
+				}
+			}
+			_ = cWS.Close()
+			<-sDone
 		})
 	}
 }

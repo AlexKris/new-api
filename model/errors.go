@@ -20,6 +20,8 @@ var (
 var (
 	ErrTokenNotProvided = errors.New("token not provided")
 	ErrTokenInvalid     = errors.New("token invalid")
+	ErrTokenScopeDenied = errors.New("token scope denied")
+	ErrTokenManager     = errors.New("group managers cannot manage tokens")
 )
 
 // Redemption errors

@@ -71,6 +71,28 @@ describe('API key Auto group form mapping', () => {
     expect(transformFormDataToPayload(defaults).auto_groups).toEqual([])
   })
 
+  test('maps the positive retention control to the inverse root-only API field', () => {
+    const retained = getApiKeyFormDefaultValues(false)
+    expect(retained.retain_payload).toBe(true)
+    expect(
+      transformFormDataToPayload(retained).disable_payload_retention
+    ).toBeUndefined()
+    expect(
+      transformFormDataToPayload(retained, true).disable_payload_retention
+    ).toBe(false)
+
+    const disabled = { ...retained, retain_payload: false }
+    expect(
+      transformFormDataToPayload(disabled, true).disable_payload_retention
+    ).toBe(true)
+    expect(
+      transformApiKeyToFormDefaults({
+        ...baseApiKey,
+        disable_payload_retention: true,
+      }).retain_payload
+    ).toBe(false)
+  })
+
   test('maps omitted, null, and empty snapshots to inheritance on edit', () => {
     const legacyApiKey: Record<string, unknown> = { ...baseApiKey }
     delete legacyApiKey.auto_groups
@@ -183,13 +205,13 @@ describe('API key Auto group form mapping', () => {
 })
 
 describe('API key user quota query form mapping', () => {
-  test('lets a new key query the user quota by default', () => {
+  test('keeps user quota queries off for a new key by default', () => {
     for (const defaultUseAutoGroup of [true, false]) {
       const defaults = getApiKeyFormDefaultValues(defaultUseAutoGroup)
 
-      expect(defaults.allow_user_quota_query).toBe(true)
+      expect(defaults.allow_user_quota_query).toBe(false)
       expect(transformFormDataToPayload(defaults).allow_user_quota_query).toBe(
-        true
+        false
       )
     }
   })

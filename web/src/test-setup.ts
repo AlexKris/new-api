@@ -131,3 +131,9 @@ for (const name of ['localStorage', 'sessionStorage'] as const) {
     value: storage,
   })
 }
+
+// Custom component tests drive React's own act() without Testing Library;
+// React only accepts that when the act environment flag is set globally.
+;(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true

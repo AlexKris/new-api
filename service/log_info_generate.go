@@ -89,6 +89,12 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	if common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens) {
 		other.SetAdmin("local_count_tokens", true)
 	}
+	if common.GetContextKeyBool(ctx, constant.ContextKeyDisablePayloadRetention) {
+		other.SetAdmin("payload_retention", "disabled_by_token")
+	}
+	if report, ok := common.GetContextKey(ctx, constant.ContextKeyDataMasking); ok && report != nil {
+		other.SetAdmin("data_masking", report)
+	}
 
 	AppendChannelAffinityAdminInfo(ctx, other)
 	if events := RequestPolicy(ctx).Events(); len(events) > 0 {
@@ -108,12 +114,18 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	other.SetPublic("model_price", modelPrice)
 	other.SetPublic("user_group_ratio", userGroupRatio)
 	other.SetPublic("frt", float64(relayInfo.FirstResponseTime.UnixMilli()-relayInfo.StartTime.UnixMilli()))
+	if estimatedPromptTokens := relayInfo.GetEstimatePromptTokens(); estimatedPromptTokens > 0 {
+		other.SetPublic("estimated_prompt_tokens", estimatedPromptTokens)
+	}
 	if relayInfo.ReasoningEffort != "" {
 		other.SetPublic("reasoning_effort", relayInfo.ReasoningEffort)
 	}
 	if relayInfo.IsModelMapped {
 		other.SetPublic("is_model_mapped", true)
 		other.SetPublic("upstream_model_name", relayInfo.UpstreamModelName)
+		if relayInfo.OriginModelName != "" {
+			other.SetPublic("origin_model_name", relayInfo.OriginModelName)
+		}
 	}
 
 	isSystemPromptOverwritten := common.GetContextKeyBool(ctx, constant.ContextKeySystemPromptOverride)
@@ -129,6 +141,7 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	appendBillingInfo(relayInfo, other)
 	appendParamOverrideInfo(relayInfo, other)
 	appendStreamStatus(relayInfo, other)
+	AppendRequestClientInfo(ctx, other)
 	return other
 }
 

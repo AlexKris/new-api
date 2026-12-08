@@ -29,6 +29,7 @@ import {
   testChannel,
   updateChannel,
   updateChannelStatus,
+  batchUpdateChannelDataMaskingPolicy,
   batchUpdateChannelStatus,
   batchDeleteChannels,
   batchSetChannelTag,
@@ -41,7 +42,11 @@ import {
   updateAllChannelsBalance,
 } from '../api'
 import { CHANNEL_STATUS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
-import type { ChannelTestResponse, CopyChannelParams } from '../types'
+import type {
+  ChannelDataMaskingPolicy,
+  ChannelTestResponse,
+  CopyChannelParams,
+} from '../types'
 
 // ============================================================================
 // Query Keys
@@ -653,6 +658,47 @@ export async function handleTestAllChannels(
     }
   } catch (error) {
     handleServerError(error, i18next.t('Failed to test all channels'))
+  }
+}
+
+/**
+ * Batch update channel data masking policy (root browser session only)
+ */
+export async function handleBatchUpdateDataMaskingPolicy(
+  ids: number[],
+  policy: ChannelDataMaskingPolicy,
+  queryClient?: QueryClient,
+  onSuccess?: () => void
+): Promise<void> {
+  if (ids.length === 0) return
+  try {
+    const batchSize = 200
+    let totalUpdated = 0
+    for (let i = 0; i < ids.length; i += batchSize) {
+      const chunkIds = ids.slice(i, i + batchSize)
+      const response = await batchUpdateChannelDataMaskingPolicy(
+        chunkIds,
+        policy
+      )
+      if (!response.success) {
+        handleServerError(response, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
+        return
+      }
+      totalUpdated += response.data?.updated ?? 0
+    }
+    queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+    if (totalUpdated === 0) {
+      toast.info(i18next.t('Selected channels already match this policy'))
+    } else {
+      toast.success(
+        i18next.t('Updated data masking policy for {{count}} channel(s)', {
+          count: totalUpdated,
+        })
+      )
+    }
+    onSuccess?.()
+  } catch (error) {
+    handleServerError(error, i18next.t(ERROR_MESSAGES.UPDATE_FAILED))
   }
 }
 

@@ -105,6 +105,40 @@ func UpdateGroupGroupRatioByJSONString(jsonStr string) error {
 	return types.LoadFromJsonString(groupGroupRatioMap, jsonStr)
 }
 
+func ReplaceAllGroupRatios(base map[string]float64, nested map[string]map[string]float64, special map[string]map[string]string) {
+	groupRatioMap.Clear()
+	groupRatioMap.AddAll(base)
+
+	nestedCopy := make(map[string]map[string]float64, len(nested))
+	for ug, inner := range nested {
+		if len(inner) == 0 {
+			continue
+		}
+		m := make(map[string]float64, len(inner))
+		for k, v := range inner {
+			m[k] = v
+		}
+		nestedCopy[ug] = m
+	}
+	groupGroupRatioMap.Clear()
+	groupGroupRatioMap.AddAll(nestedCopy)
+
+	specialMap := GetGroupRatioSetting().GroupSpecialUsableGroup
+	specialCopy := make(map[string]map[string]string, len(special))
+	for ug, inner := range special {
+		if len(inner) == 0 {
+			continue
+		}
+		m := make(map[string]string, len(inner))
+		for k, v := range inner {
+			m[k] = v
+		}
+		specialCopy[ug] = m
+	}
+	specialMap.Clear()
+	specialMap.AddAll(specialCopy)
+}
+
 func CheckGroupRatio(jsonStr string) error {
 	checkGroupRatio := make(map[string]float64)
 	err := json.Unmarshal([]byte(jsonStr), &checkGroupRatio)

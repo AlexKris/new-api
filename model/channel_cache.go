@@ -37,8 +37,10 @@ func InitChannelCache() {
 	for _, channel := range channels {
 		newChannelId2channel[channel.Id] = channel
 		if channel.Type == constant.ChannelTypeAdvancedCustom {
-			if config := channel.GetOtherSettings().AdvancedCustom; config != nil {
-				newChannel2advancedCustomConfig[channel.Id] = config
+			if otherSettings, err := channel.ParseOtherSettings(); err != nil {
+				common.SysLog(common.LogText("failed to parse advanced custom channel other_settings in InitChannelCache: channel_id=%d, error=%v", channel.Id, err))
+			} else if otherSettings.AdvancedCustom != nil {
+				newChannel2advancedCustomConfig[channel.Id] = otherSettings.AdvancedCustom
 			}
 		}
 	}
@@ -112,6 +114,51 @@ func SyncChannelCache(frequency int) {
 		common.SysLog(common.LogText("syncing channels from database"))
 		InitChannelCache()
 	}
+}
+
+// CachedPoolHasProtectedChannel reports whether the warm in-memory channel
+// cache proves (group, model) already contains at least one healthy protected
+// (required/unset) candidate channel and zero corrupted/missing channels.
+// Returning false forces a primary-DB evaluation (used for cold cache, pure
+// trusted_plaintext Branch A candidates, or corrupted entries).
+func CachedPoolHasProtectedChannel(group, modelName string, filters []dto.ChannelFilter) bool {
+	if !common.MemoryCacheEnabled {
+		return false
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+
+	channels, _ := filterCandidateIDs(group2model2channels[group][modelName], modelName, filters)
+	if len(channels) == 0 {
+		normalizedModel := ratio_setting.RoutingMatchModelName(modelName)
+		if normalizedModel != "" && normalizedModel != modelName {
+			channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], modelName, filters)
+		}
+	}
+	if len(channels) == 0 {
+		return false
+	}
+	hasProtected := false
+	for _, id := range channels {
+		ch, ok := channelsIDM[id]
+		if !ok || ch == nil {
+			return false
+		}
+		if ch.Status != common.ChannelStatusEnabled {
+			continue
+		}
+		policy, err := ch.EffectiveDataMaskingPolicy()
+		if err != nil {
+			return false
+		}
+		if _, err := ch.ParseOtherSettings(); err != nil {
+			return false
+		}
+		if policy == kitdto.ChannelDataMaskingPolicyRequired || policy == kitdto.ChannelDataMaskingPolicyUnset {
+			hasProtected = true
+		}
+	}
+	return hasProtected
 }
 
 func GetRandomSatisfiedChannel(
@@ -295,8 +342,10 @@ func CacheUpdateChannel(channel *Channel) {
 	}
 	delete(channel2advancedCustomConfig, channel.Id)
 	if channel.Type == constant.ChannelTypeAdvancedCustom {
-		if config := channel.GetOtherSettings().AdvancedCustom; config != nil {
-			channel2advancedCustomConfig[channel.Id] = config
+		if otherSettings, err := channel.ParseOtherSettings(); err != nil {
+			common.SysLog(common.LogText("failed to parse advanced custom channel other_settings in CacheUpdateChannel: channel_id=%d, error=%v", channel.Id, err))
+		} else if otherSettings.AdvancedCustom != nil {
+			channel2advancedCustomConfig[channel.Id] = otherSettings.AdvancedCustom
 		}
 	}
 	logger.LogDebug(nil, "CacheUpdateChannel after: id=%d, name=%s, status=%d, polling_index=%d", channel.Id, channel.Name, channel.Status, channel.ChannelInfo.MultiKeyPollingIndex)

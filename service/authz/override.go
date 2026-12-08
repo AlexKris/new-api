@@ -119,7 +119,11 @@ func ExplicitUserOverrides(userID int) PermissionsMap {
 		}
 		actions := make(map[string]bool, len(policies))
 		for _, policy := range policies {
-			if len(policy) >= 3 && isKnownPermission(Permission{Resource: policy[1], Action: policy[2]}) {
+			if len(policy) >= 3 {
+				permission := Permission{Resource: policy[1], Action: policy[2]}
+				if !isKnownPermission(permission) || isRootOnlyPermission(permission) {
+					continue
+				}
 				effect := policyEffect(policy)
 				if effect == EffectAllow || effect == EffectDeny {
 					actions[policy[2]] = effect == EffectAllow
@@ -138,6 +142,9 @@ func ExplicitUserOverrides(userID int) PermissionsMap {
 func userOverridePolicies(e *casbin.SyncedEnforcer, resource string, actions map[string]bool) []overridePolicy {
 	overrides := make([]overridePolicy, 0, len(actions))
 	for _, action := range catalogActions(resource) {
+		if action.RootOnly {
+			continue
+		}
 		desired, ok := actions[action.Action]
 		if !ok {
 			continue
@@ -160,4 +167,61 @@ func userOverridePolicies(e *casbin.SyncedEnforcer, resource string, actions map
 		return overrides[i].Action < overrides[j].Action
 	})
 	return overrides
+}
+
+// EffectivePermissionsInTx computes the sorted effective Casbin permission list
+// ("resource:action") for userID using the uncommitted view of casbin_rule
+// inside tx so concurrent PAT grants/updates and admin matrix edits share one
+// transactional view of effective permissions.
+func EffectivePermissionsInTx(tx *gorm.DB, userID int, role int) ([]string, error) {
+	if role < common.RoleAdminUser {
+		return []string{}, nil
+	}
+	if role >= common.RoleRootUser {
+		all := AllPermissions()
+		out := make([]string, 0, len(all))
+		for _, p := range all {
+			out = append(out, p.Resource+":"+p.Action)
+		}
+		sort.Strings(out)
+		return out, nil
+	}
+	if tx == nil {
+		tx = model.DB
+	}
+	if tx == nil {
+		return nil, fmt.Errorf("database handle is nil")
+	}
+	e := currentEnforcer()
+	var rules []model.CasbinRule
+	if err := tx.Where("ptype = ? AND v0 = ?", "p", UserSubject(userID)).Find(&rules).Error; err != nil {
+		return nil, err
+	}
+	overrides := make(map[Permission]string, len(rules))
+	for _, r := range rules {
+		perm := Permission{Resource: r.V1, Action: r.V2}
+		if !isKnownPermission(perm) || isRootOnlyPermission(perm) {
+			continue
+		}
+		if r.V3 == EffectAllow || r.V3 == EffectDeny {
+			overrides[perm] = r.V3
+		}
+	}
+	allowed := make([]string, 0)
+	for _, p := range AllPermissions() {
+		if isRootOnlyPermission(p) {
+			continue
+		}
+		if eff, ok := overrides[p]; ok {
+			if eff == EffectAllow {
+				allowed = append(allowed, p.Resource+":"+p.Action)
+			}
+			continue
+		}
+		if e != nil && roleBaselineAllows(e, managedRoleKey, p) {
+			allowed = append(allowed, p.Resource+":"+p.Action)
+		}
+	}
+	sort.Strings(allowed)
+	return allowed, nil
 }

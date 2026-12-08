@@ -35,6 +35,51 @@ type ChannelSettings struct {
 	// TLSInsecureSkipVerify accepts upstream certificates that fail
 	// verification, such as self-signed ones, for this channel only.
 	TLSInsecureSkipVerify bool `json:"tls_insecure_skip_verify,omitempty"`
+	// DataMaskingEnabled gates request-side sensitive data detection and
+	// replacement on this channel (legacy projection of DataMaskingPolicy == "required").
+	DataMaskingEnabled bool `json:"data_masking_enabled,omitempty"`
+	// DataMaskingPolicy explicitly distinguishes protected ("required"),
+	// default-protected unconfigured ("unset"), and root-authorized domestic/
+	// intranet plaintext ("trusted_plaintext") channels.
+	DataMaskingPolicy string `json:"data_masking_policy,omitempty"`
+	// BillByMappedModel prices and settles requests routed to this channel
+	// using the final model_mapping target model instead of OriginModelName
+	// whenever model_mapping rewrites the outbound model.
+	BillByMappedModel bool `json:"bill_by_mapped_model,omitempty"`
+}
+
+const (
+	ChannelDataMaskingPolicyUnset            = "unset"
+	ChannelDataMaskingPolicyRequired         = "required"
+	ChannelDataMaskingPolicyTrustedPlaintext = "trusted_plaintext"
+	ChannelDataMaskingPolicyCorrupted        = "corrupted"
+)
+
+func IsValidChannelDataMaskingPolicy(policy string) bool {
+	switch policy {
+	case ChannelDataMaskingPolicyUnset, ChannelDataMaskingPolicyRequired, ChannelDataMaskingPolicyTrustedPlaintext:
+		return true
+	default:
+		return false
+	}
+}
+
+// EffectiveDataMaskingPolicy resolves the canonical tri-state channel masking
+// policy. Legacy channels without data_masking_policy map true -> "required"
+// and false -> "unset" (never silently "trusted_plaintext"). Any unknown
+// non-empty value resolves to "corrupted" (fail-closed).
+func (s ChannelSettings) EffectiveDataMaskingPolicy() string {
+	switch s.DataMaskingPolicy {
+	case "":
+		if s.DataMaskingEnabled {
+			return ChannelDataMaskingPolicyRequired
+		}
+		return ChannelDataMaskingPolicyUnset
+	case ChannelDataMaskingPolicyUnset, ChannelDataMaskingPolicyRequired, ChannelDataMaskingPolicyTrustedPlaintext:
+		return s.DataMaskingPolicy
+	default:
+		return ChannelDataMaskingPolicyCorrupted
+	}
 }
 
 // BindsTaskPlugin reports whether the channel is bound to the task plugin,

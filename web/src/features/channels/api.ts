@@ -28,6 +28,7 @@ import type {
   BatchSetTagParams,
   Channel,
   ChannelBalanceResponse,
+  ChannelDataMaskingPolicy,
   ChannelOpsResponse,
   ChannelTestResponse,
   CopyChannelParams,
@@ -236,6 +237,25 @@ export async function batchUpdateChannelStatus(
   const res = await api.post(
     '/api/channel/status/batch',
     { ids, status },
+    channelActionConfig()
+  )
+  return res.data
+}
+
+/**
+ * Batch update channel data_masking_policy (root browser session only).
+ */
+export async function batchUpdateChannelDataMaskingPolicy(
+  ids: number[],
+  policy: ChannelDataMaskingPolicy
+): Promise<{
+  success: boolean
+  message?: string
+  data?: { matched: number; updated: number }
+}> {
+  const res = await api.patch(
+    '/api/channel/data_masking',
+    { ids, policy },
     channelActionConfig()
   )
   return res.data

@@ -21,9 +21,12 @@ import { useQueryClient } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
 import {
   AlertTriangle,
+  BadgeDollarSign,
   ChevronDown,
   ChevronRight,
   ListOrdered,
+  ShieldCheck,
+  ShieldOff,
   Shuffle,
   SlidersHorizontal,
 } from 'lucide-react'
@@ -79,6 +82,7 @@ import {
   parseModelsList,
   parseGroupsList,
   parseChannelSettings,
+  resolveChannelDataMaskingPolicy,
   channelsQueryKeys,
   handleUpdateChannelField,
   handleUpdateTagField,
@@ -728,6 +732,9 @@ export function useChannelsColumns(
           // Regular channel row
           const settings = parseChannelSettings(channel.setting)
           const isPassThrough = settings.pass_through_body_enabled === true
+          const dataMaskingPolicy = resolveChannelDataMaskingPolicy(settings)
+          const isBillByMappedModel =
+            settings.bill_by_mapped_model === true && !isPassThrough
           const hasParamOverride = Boolean(channel.param_override?.trim())
 
           return (
@@ -739,6 +746,70 @@ export function useChannelsColumns(
                     className='font-medium'
                     maxWidth='max-w-full'
                   />
+                  {dataMaskingPolicy === 'required' && (
+                    <TooltipProvider delay={100}>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <span
+                              className='inline-flex shrink-0'
+                              aria-label={t(
+                                'Data masking is required for this channel'
+                              )}
+                            >
+                              <ShieldCheck
+                                className='h-3.5 w-3.5 flex-shrink-0 text-emerald-600 dark:text-emerald-400'
+                                aria-hidden='true'
+                              />
+                            </span>
+                          }
+                        />
+                        <TooltipContent side='top'>
+                          {t('Data masking is required for this channel')}
+                        </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                  )}
+                  {dataMaskingPolicy === 'trusted_plaintext' && (
+                    <TooltipProvider delay={100}>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <span
+                              className='inline-flex shrink-0'
+                              aria-label={t(
+                                'Trusted plaintext channel (root-authorized)'
+                              )}
+                            >
+                              <ShieldOff
+                                className='h-3.5 w-3.5 flex-shrink-0 text-amber-600 dark:text-amber-400'
+                                aria-hidden='true'
+                              />
+                            </span>
+                          }
+                        />
+                        <TooltipContent side='top'>
+                          {t('Trusted plaintext channel (root-authorized)')}
+                        </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                  )}
+                  {isBillByMappedModel && (
+                    <TooltipProvider delay={100}>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <BadgeDollarSign className='h-3.5 w-3.5 flex-shrink-0 text-sky-600 dark:text-sky-400' />
+                          }
+                        />
+                        <TooltipContent side='top'>
+                          {t(
+                            'Bill by mapped model is enabled for this channel'
+                          )}
+                        </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                  )}
                   {isPassThrough && (
                     <TooltipProvider delay={100}>
                       <Tooltip>

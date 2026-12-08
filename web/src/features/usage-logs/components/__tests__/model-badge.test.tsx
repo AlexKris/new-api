@@ -26,6 +26,8 @@ import {
 } from '@/features/channels/lib/model-categories'
 import { getLobeIconNames } from '@/lib/lobe-icon'
 
+import type { UsageLog } from '../../data/schema'
+import { formatModelName } from '../../lib/format'
 import { ModelBadge } from '../model-badge'
 
 const providers = [
@@ -430,3 +432,51 @@ it.each([
     ).not.toBeInTheDocument()
   }
 )
+
+it('surfaces origin_model_name as Request Model when log.model_name records the mapped billing model without response observations', async () => {
+  const user = userEvent.setup()
+  const modelInfo = formatModelName({
+    id: 1,
+    user_id: 1,
+    created_at: 0,
+    type: 2,
+    content: '',
+    username: 'alice',
+    token_name: 'dev',
+    model_name: 'gpt-6.1-sol',
+    quota: 1120,
+    prompt_tokens: 1000,
+    completion_tokens: 100,
+    use_time: 1,
+    is_stream: true,
+    channel: 92,
+    channel_name: 'sub2api-pro100-out',
+    token_id: 1,
+    group: 'default',
+    ip: '',
+    other: JSON.stringify({
+      is_model_mapped: true,
+      origin_model_name: 'gpt-6-astra',
+      upstream_model_name: 'gpt-6.1-sol',
+    }),
+  } as UsageLog)
+
+  expect(modelInfo).toMatchObject({
+    name: 'gpt-6.1-sol',
+    isMapped: true,
+    requestModel: 'gpt-6-astra',
+    actualModel: 'gpt-6.1-sol',
+  })
+
+  render(
+    <ModelBadge
+      modelName={modelInfo.name}
+      requestModel={modelInfo.requestModel}
+      actualModel={modelInfo.actualModel}
+    />
+  )
+  await user.click(screen.getByRole('button', { name: 'Model: gpt-6.1-sol' }))
+  expect(await screen.findByText('Request Model:')).toBeVisible()
+  expect(screen.getByText('gpt-6-astra')).toBeVisible()
+  expect(screen.getByText('Actual Model:')).toBeVisible()
+})

@@ -18,11 +18,18 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
+import { ShieldCheck, ShieldOff } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { StatusBadge } from '@/components/status-badge'
 import { Checkbox } from '@/components/ui/checkbox'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { useMediaQuery } from '@/hooks'
 import { toIntlLocale } from '@/i18n/languages'
 import { getUserGroups } from '@/lib/api'
@@ -31,6 +38,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { API_KEY_STATUSES } from '../constants'
+import { resolveTokenDataMaskingMode } from '../lib'
 import type { ApiKey } from '../types'
 import { ApiKeyGroupCell } from './api-key-group-cell'
 import { ApiKeyQuotaCell } from './api-key-quota-cell'
@@ -106,9 +114,69 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
       {
         accessorKey: 'name',
         header: t('Name'),
-        cell: ({ row }) => (
-          <span className='font-medium'>{row.getValue('name')}</span>
-        ),
+        cell: ({ row }) => {
+          const hasMaskingPolicy =
+            row.original.data_masking_mode !== undefined ||
+            row.original.data_masking_enabled !== undefined
+          const maskingMode = hasMaskingPolicy
+            ? resolveTokenDataMaskingMode(row.original)
+            : null
+          return (
+            <div className='flex max-w-full min-w-0 items-center gap-1.5'>
+              <span className='truncate font-medium'>
+                {row.getValue('name')}
+              </span>
+              {maskingMode === 'enabled' && (
+                <TooltipProvider delay={100}>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <span
+                          className='inline-flex shrink-0'
+                          aria-label={t(
+                            'Data masking is enabled for this API key'
+                          )}
+                        >
+                          <ShieldCheck
+                            className='size-3.5 text-emerald-600 dark:text-emerald-400'
+                            aria-hidden='true'
+                          />
+                        </span>
+                      }
+                    />
+                    <TooltipContent side='top'>
+                      {t('Data masking is enabled for this API key')}
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+              )}
+              {maskingMode === 'exempt' && (
+                <TooltipProvider delay={100}>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <span
+                          className='inline-flex shrink-0'
+                          aria-label={t(
+                            'Data masking is explicitly exempt for this API key'
+                          )}
+                        >
+                          <ShieldOff
+                            className='size-3.5 text-amber-600 dark:text-amber-400'
+                            aria-hidden='true'
+                          />
+                        </span>
+                      }
+                    />
+                    <TooltipContent side='top'>
+                      {t('Data masking is explicitly exempt for this API key')}
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+              )}
+            </div>
+          )
+        },
         size: 180,
         meta: { mobileTitle: true },
       },

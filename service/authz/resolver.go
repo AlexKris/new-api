@@ -18,6 +18,9 @@ func Can(userID int, systemRole int, permission Permission) bool {
 	if !isKnownPermission(permission) {
 		return false
 	}
+	if isRootOnlyPermission(permission) {
+		return false
+	}
 
 	e := currentEnforcer()
 	if e == nil {

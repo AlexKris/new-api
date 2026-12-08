@@ -32,6 +32,7 @@ import type {
   ManageUserAction,
   ManageUserQuotaPayload,
   ApiResponse,
+  ManagedGroupsData,
 } from './types'
 
 // A step-up proof is single-use, so the request carrying it must never be
@@ -206,6 +207,21 @@ export async function resetUserTwoFA(
  */
 export async function getGroups(): Promise<ApiResponse<string[]>> {
   const res = await api.get('/api/group/')
+  return res.data
+}
+
+export async function getManagedGroups(
+  userId: number
+): Promise<ApiResponse<ManagedGroupsData>> {
+  const res = await api.get(`/api/user/${userId}/managed-groups`)
+  return res.data
+}
+
+export async function updateManagedGroups(
+  userId: number,
+  groups: string[]
+): Promise<ApiResponse<ManagedGroupsData>> {
+  const res = await api.put(`/api/user/${userId}/managed-groups`, { groups })
   return res.data
 }
 

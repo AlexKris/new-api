@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
@@ -62,10 +63,78 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 	return groupRatioInfo
 }
 
+func isPassThroughBodyForContext(c *gin.Context, originModel string) bool {
+	if model_setting.GetGlobalSettings().PassThroughRequestEnabled {
+		return true
+	}
+	if c == nil {
+		return false
+	}
+	channelSetting, ok := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	if ok && channelSetting.PassThroughBodyEnabled {
+		return true
+	}
+	if common.GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeAdvancedCustom &&
+		c.Request != nil && c.Request.URL != nil {
+		if otherSettings, ok := common.GetContextKeyType[dto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting); ok {
+			route, matched := otherSettings.AdvancedCustom.MatchPathForModel(c.Request.URL.Path, originModel)
+			if matched && route.PassThroughBodyEnabled {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ResolveChannelMappedBillingTarget returns the channel-mapped model when the
+// selected channel enables BillByMappedModel and body pass-through is inactive;
+// otherwise it returns info.GetOriginModelName() unchanged.
+func ResolveChannelMappedBillingTarget(c *gin.Context, info *relaycommon.RelayInfo) (string, error) {
+	if info == nil {
+		return "", nil
+	}
+	origin := info.GetOriginModelName()
+	if c == nil {
+		return origin, nil
+	}
+	channelSetting, ok := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	if !ok || !channelSetting.BillByMappedModel || isPassThroughBodyForContext(c, origin) {
+		return origin, nil
+	}
+	mappedModel, mapped, err := ResolveMappedModelName(c.GetString(string(constant.ContextKeyChannelModelMapping)), origin)
+	if err != nil {
+		return "", err
+	}
+	if mapped && mappedModel != "" {
+		return mappedModel, nil
+	}
+	return origin, nil
+}
+
+// ResolveEffectiveBillingModel computes the canonical pricing identity for the
+// current channel context (honouring BillByMappedModel + model_mapping before
+// applying suffix/alias normalization).
+func ResolveEffectiveBillingModel(c *gin.Context, info *relaycommon.RelayInfo) (string, error) {
+	target, err := ResolveChannelMappedBillingTarget(c, info)
+	if err != nil || target == "" {
+		return target, err
+	}
+	if matched := resolveBillingModelName(target); matched != "" {
+		return matched, nil
+	}
+	return target, nil
+}
+
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
 	if info != nil {
-		if matched := resolveBillingModelName(info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
+		matched, err := ResolveEffectiveBillingModel(c, info)
+		if err != nil {
+			return hosttypes.PriceData{}, err
+		}
+		if matched != "" && matched != info.OriginModelName {
 			info.BillingModelName = matched
+		} else {
+			info.BillingModelName = ""
 		}
 	}
 	billingModelName := info.GetBillingModelName()
@@ -76,6 +145,9 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	// Check if this model uses tiered_expr billing
 	if billing_setting.GetBillingMode(billingModelName) == billing_setting.BillingModeTieredExpr {
 		return modelPriceHelperTiered(c, info, billingModelName, promptTokens, groupRatioInfo)
+	}
+	if info != nil {
+		info.TieredBillingSnapshot = nil
 	}
 
 	var preConsumedQuota int
@@ -212,20 +284,32 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 // ModelPriceHelperPerCall 按次/按量计费的 PriceHelper (MJ、Task)
 func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (hosttypes.PriceData, error) {
 	groupRatioInfo := HandleGroupRatio(c, info)
+	if info != nil {
+		target, err := ResolveChannelMappedBillingTarget(c, info)
+		if err != nil {
+			return hosttypes.PriceData{}, err
+		}
+		if target != "" && target != info.OriginModelName {
+			info.BillingModelName = target
+		} else {
+			info.BillingModelName = ""
+		}
+	}
+	billingModelName := info.GetBillingModelName()
 
-	modelPrice, success := ratio_setting.GetModelPrice(info.OriginModelName, true)
+	modelPrice, success := ratio_setting.GetModelPrice(billingModelName, true)
 	usePrice := success
 	var modelRatio float64
 
 	if !success {
-		defaultPrice, ok := ratio_setting.GetDefaultModelPriceMap()[info.OriginModelName]
+		defaultPrice, ok := ratio_setting.GetDefaultModelPriceMap()[billingModelName]
 		if ok {
 			modelPrice = defaultPrice
 			usePrice = true
 		} else {
 			var ratioSuccess bool
 			var matchName string
-			modelRatio, ratioSuccess, matchName = ratio_setting.GetModelRatio(info.OriginModelName)
+			modelRatio, ratioSuccess, matchName = ratio_setting.GetModelRatio(billingModelName)
 			acceptUnsetRatio := false
 			if info.UserSetting.AcceptUnsetRatioModel {
 				acceptUnsetRatio = true

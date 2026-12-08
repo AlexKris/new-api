@@ -21,9 +21,15 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import { Main } from '@/components/layout'
 import { Playground } from '@/features/playground'
 import { isSidebarModuleEnabled } from '@/lib/nav-modules'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/playground/')({
   beforeLoad: () => {
+    const { auth } = useAuthStore.getState()
+    if (auth.user?.role !== ROLE.SUPER_ADMIN) {
+      throw redirect({ to: '/403' })
+    }
     if (!isSidebarModuleEnabled('chat', 'playground')) {
       throw redirect({ to: '/dashboard' })
     }

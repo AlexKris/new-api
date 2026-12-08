@@ -84,12 +84,17 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"request_policy_setting.mode": "off"}), "the removed mode switch is not a policy option")
 			assert.False(t, CurrentRequestPolicy().Affinity.Rules[0].SkipRetryOnFailure)
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"])
+			verBeforeReload := CurrentRequestPolicy().Version
 			loadOptionsFromDatabase()
 			loadOptionsFromDatabase()
+			assert.Equal(t, verBeforeReload, CurrentRequestPolicy().Version, "routine 60s option reloads with unchanged policy must not bump Version")
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "legacy rule JSON survives reloads without dropping extension fields")
 			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "strict"}))
+			assert.Greater(t, CurrentRequestPolicy().Version, verBeforeReload, "real policy option update must bump Version")
+			verAfterChange := CurrentRequestPolicy().Version
 			loadOptionsFromDatabase()
 			loadOptionsFromDatabase()
+			assert.Equal(t, verAfterChange, CurrentRequestPolicy().Version, "repeated reloads after update must keep Version stable")
 			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode)
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "a global mode never rewrites rule fields")
 			snapshot := CurrentRequestPolicy()
@@ -117,6 +122,67 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "2", option.Value)
 			loadOptionsFromDatabase()
 			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode, "a failed save keeps the persisted global mode")
+
+			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{
+				"data_masking_setting.mode":               "replace",
+				"data_masking_setting.all_tokens":         "true",
+				"data_masking_setting.categories":         `["email"," phone ","email"]`,
+				"data_masking_setting.replace_categories": `["phone","phone"]`,
+				"data_masking_setting.max_body_bytes":     "4096",
+				"data_masking_setting.dictionary":         `["projectx"]`,
+			}))
+			masking := operation_setting.DataMaskingSetting{
+				Mode:              "replace",
+				AllTokens:         true,
+				Categories:        []string{"email", "phone"},
+				ReplaceCategories: []string{"phone"},
+				MaxBodyBytes:      4096,
+				Dictionary:        []string{"projectx"},
+			}
+			assert.Equal(t, masking, CurrentRequestPolicy().DataMasking)
+			assert.Equal(t, "replace", operation_setting.GetDataMaskingSetting().Mode, "the runtime global follows the same write")
+			assert.True(t, operation_setting.GetDataMaskingSetting().AllTokens)
+			assert.Equal(t, 4096, operation_setting.GetDataMaskingSetting().MaxBodyBytes)
+			require.NoError(t, UpdateOption("data_masking_setting.mode", "off"))
+			require.NoError(t, UpdateOption("data_masking_setting.all_tokens", "false"))
+			assert.Equal(t, "off", CurrentRequestPolicy().DataMasking.Mode)
+			assert.False(t, CurrentRequestPolicy().DataMasking.AllTokens)
+			assert.Equal(t, "off", operation_setting.GetDataMaskingSetting().Mode)
+
+			t.Setenv("DATA_MASKING_HMAC_KEY", "")
+			common.OptionMapRWMutex.Lock()
+			delete(common.OptionMap, dataMaskingHMACOptionKey)
+			common.OptionMapRWMutex.Unlock()
+			firstHMACKey := DataMaskingHMACKey()
+			require.Len(t, firstHMACKey, 32)
+			var hmacOption Option
+			require.NoError(t, db.Where(map[string]any{"key": dataMaskingHMACOptionKey}).First(&hmacOption).Error)
+			assert.Len(t, hmacOption.Value, 64)
+			common.OptionMapRWMutex.Lock()
+			delete(common.OptionMap, dataMaskingHMACOptionKey)
+			common.OptionMapRWMutex.Unlock()
+			assert.Equal(t, firstHMACKey, DataMaskingHMACKey(), "DataMaskingHMACSecret persists atomically and stays idempotent across restarts")
+			snapshot = CurrentRequestPolicy()
+			for _, values := range []map[string]string{
+				{"data_masking_setting.mode": "block"},
+				{"data_masking_setting.all_tokens": "maybe"},
+				{"data_masking_setting.categories": `["email","future_rule"]`},
+				{"data_masking_setting.replace_categories": `["phone","future_rule"]`},
+				{"data_masking_setting.categories": `["email"`},
+				{"data_masking_setting.max_body_bytes": "1.5"},
+				{"data_masking_setting.dictionary": `"projectx"`},
+				{"data_masking_setting.dictionary": `["星辰 => 星辰集团"]`},
+				{"data_masking_setting.dictionary": `["星辰科技 => "]`},
+				{"data_masking_setting.unknown": "1"},
+			} {
+				assert.Error(t, UpdateRequestPolicyOptions(values), values)
+				assert.Same(t, snapshot, CurrentRequestPolicy())
+			}
+			require.NoError(t, db.Model(&Option{}).Where(map[string]any{"key": "data_masking_setting.categories"}).Update("value", `["email","future_rule"]`).Error)
+			loadOptionsFromDatabase()
+			loadOptionsFromDatabase()
+			assert.Equal(t, []string{"email"}, CurrentRequestPolicy().DataMasking.Categories, "an unknown category is dropped at load")
+			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode, "and never drops the rest of the policy")
 		})
 	}
 }

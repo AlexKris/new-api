@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -17,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service/datamask"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/image/webp"
@@ -50,7 +52,11 @@ func LoadFileSource(c *gin.Context, source types.FileSource, reason ...string) (
 	}
 
 	if common.DebugEnabled {
-		logger.LogDebug(c, "LoadFileSource starting for: %s", source.GetIdentifier())
+		identifier := source.GetIdentifier()
+		if _, isURL := source.(*types.URLSource); isURL || strings.Contains(identifier, "://") {
+			identifier = RedactURLForLog(identifier)
+		}
+		logger.LogDebug(c, "LoadFileSource starting for: %s", identifier)
 	}
 
 	// 1. 快速检查内部缓存
@@ -155,17 +161,29 @@ func CleanupFileSources(c *gin.Context) {
 
 // loadFromURL 从 URL 加载文件
 func loadFromURL(c *gin.Context, url string, reason ...string) (*types.CachedFileData, error) {
+	if apiErr := ValidateExternalImageURLBeforeFetch(c, url); apiErr != nil {
+		return nil, apiErr
+	}
 	// 下载文件
 	var maxFileSize = constant.MaxFileDownloadMB * 1024 * 1024
 
 	if common.DebugEnabled {
 		logger.LogDebug(c, "loadFromURL: initiating download")
 	}
-	resp, err := DoDownloadRequest(url, reason...)
+	resp, err := DoDownloadRequestWithContext(c, url, reason...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to download file from %s: %w", url, err)
+		var apiErr *types.NewAPIError
+		if errors.As(err, &apiErr) {
+			return nil, apiErr
+		}
+		return nil, fmt.Errorf("failed to download file from %s", RedactURLForLog(url))
 	}
 	defer resp.Body.Close()
+	if resp.Request != nil && resp.Request.URL != nil {
+		if apiErr := ValidateExternalImageURLBeforeFetch(c, resp.Request.URL.String()); apiErr != nil {
+			return nil, apiErr
+		}
+	}
 
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("failed to download file, status code: %d", resp.StatusCode)
@@ -181,6 +199,16 @@ func loadFromURL(c *gin.Context, url string, reason ...string) (*types.CachedFil
 	}
 	if len(fileBytes) > maxFileSize {
 		return nil, fmt.Errorf("file size exceeds maximum allowed size: %dMB", constant.MaxFileDownloadMB)
+	}
+	if decision, ok := GetDataMaskingDecision(c); ok && decision != nil && decision.ProtectionRequired {
+		if _, verified := datamask.VerifyRasterImageBytes("", fileBytes); !verified {
+			return nil, types.NewErrorWithStatusCode(
+				errors.New("downloaded external media is not a verified raster image"),
+				types.ErrorCode("DATA_MASKING_UNSUPPORTED_PROTOCOL"),
+				422,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
 	}
 
 	// 转换为 base64
@@ -381,6 +409,67 @@ func loadFromBase64(base64String string, providedMimeType string) (*types.Cached
 	}
 
 	return cachedData, nil
+}
+
+// VerifyExternalImageURLAsRaster validates an external image URL (including
+// decoded path segments and redirect destinations) before any fetch and
+// confirms via SSRF-protected bounded download that the remote resource decodes
+// as a real raster image, returning canonical MIME and verified base64 bytes so
+// protected callers inline the exact verified image bytes instead of letting
+// upstream re-fetch a mutable URL.
+func VerifyExternalImageURLAsRaster(c *gin.Context, rawURL string) (string, string, *types.NewAPIError) {
+	if apiErr := ValidateExternalImageURLBeforeFetch(c, rawURL); apiErr != nil {
+		return "", "", apiErr
+	}
+	cachedData, err := LoadFileSource(c, types.NewURLFileSource(rawURL), "data_masking_raster_verify")
+	if err != nil {
+		var apiErr *types.NewAPIError
+		if errors.As(err, &apiErr) {
+			return "", "", apiErr
+		}
+		return "", "", types.NewErrorWithStatusCode(
+			errors.New("external image URL could not be verified as a raster image"),
+			types.ErrorCode("DATA_MASKING_UNSUPPORTED_PROTOCOL"),
+			http.StatusUnprocessableEntity,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	if cachedData == nil {
+		return "", "", types.NewErrorWithStatusCode(
+			errors.New("external image URL returned empty data"),
+			types.ErrorCode("DATA_MASKING_UNSUPPORTED_PROTOCOL"),
+			http.StatusUnprocessableEntity,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	b64, b64Err := cachedData.GetBase64Data()
+	if b64Err != nil || b64 == "" {
+		return "", "", types.NewErrorWithStatusCode(
+			errors.New("external image data could not be read for raster verification"),
+			types.ErrorCode("DATA_MASKING_UNSUPPORTED_PROTOCOL"),
+			http.StatusUnprocessableEntity,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	rawBytes, decErr := base64.StdEncoding.DecodeString(b64)
+	if decErr != nil {
+		return "", "", types.NewErrorWithStatusCode(
+			errors.New("external image data failed base64 decoding"),
+			types.ErrorCode("DATA_MASKING_UNSUPPORTED_PROTOCOL"),
+			http.StatusUnprocessableEntity,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	verifiedMIME, verified := datamask.VerifyRasterImageBytes("", rawBytes)
+	if !verified {
+		return "", "", types.NewErrorWithStatusCode(
+			errors.New("downloaded external media is not a verified raster image"),
+			types.ErrorCode("DATA_MASKING_UNSUPPORTED_PROTOCOL"),
+			http.StatusUnprocessableEntity,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	return verifiedMIME, b64, nil
 }
 
 // GetImageConfig 获取图片配置

@@ -8,7 +8,9 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/service/datamask"
 
 	"github.com/gin-gonic/gin"
 )
@@ -45,6 +47,19 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 	if c.Writer == nil {
 		return
 	}
+	statusCode := http.StatusOK
+	if src != nil {
+		statusCode = src.StatusCode
+	}
+	CaptureRelayCallResponse(c, data, statusCode)
+	if statusCode == http.StatusOK && c != nil {
+		if unmask, ok := common.GetContextKeyType[*datamask.ResponseUnmaskSession](c, constant.ContextKeyDataMaskingUnmask); ok && unmask != nil {
+			data = unmask.UnmaskResponseJSON(data)
+			if unresolved := unmask.TakeUnresolvedCount(); unresolved > 0 {
+				logger.LogWarn(c, common.LogText("data masking response left %d placeholder(s) unresolved", unresolved))
+			}
+		}
+	}
 
 	body := io.NopCloser(bytes.NewBuffer(data))
 
@@ -65,11 +80,7 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 	c.Writer.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
 
 	// Write header with status code (this sends the headers)
-	if src != nil {
-		c.Writer.WriteHeader(src.StatusCode)
-	} else {
-		c.Writer.WriteHeader(http.StatusOK)
-	}
+	c.Writer.WriteHeader(statusCode)
 
 	_, err := io.Copy(c.Writer, body)
 	if err != nil {

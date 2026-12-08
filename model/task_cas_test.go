@@ -43,12 +43,15 @@ func TestMain(m *testing.M) {
 		&AuthFlow{},
 		&ExternalIdentityClaim{},
 		&Token{},
+		&GroupManagerScope{},
 		&PasskeyCredential{},
 		&TwoFA{},
 		&TwoFABackupCode{},
 		&Log{},
+		&AuditLog{},
 		&Channel{},
 		&QuotaData{},
+		&QuotaDataFlushBatch{},
 		&Ability{},
 		&TopUp{},
 		&SubscriptionPlan{},
@@ -78,12 +81,15 @@ func truncateTables(t *testing.T) {
 		DB.Exec("DELETE FROM two_fa_backup_codes")
 		DB.Exec("DELETE FROM two_fas")
 		DB.Exec("DELETE FROM tokens")
+		DB.Exec("DELETE FROM group_manager_scopes")
 		DB.Exec("DELETE FROM user_access_tokens")
 		DB.Exec("DELETE FROM user_oauth_bindings")
 		DB.Exec("DELETE FROM users")
 		DB.Exec("DELETE FROM logs")
 		DB.Exec("DELETE FROM channels")
 		DB.Exec("DELETE FROM quota_data")
+		DB.Exec("DELETE FROM quota_data_flush_batches")
+		DB.Exec("DELETE FROM audit_logs")
 		DB.Exec("DELETE FROM abilities")
 		DB.Exec("DELETE FROM top_ups")
 		DB.Exec("DELETE FROM subscription_orders")

@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // accessTokenMinLifetimeSecs is the shortest expiry a new access token may have.
@@ -96,8 +97,13 @@ func GetAccessTokenCatalog(c *gin.Context) {
 	if !ok {
 		return
 	}
+	groups, err := service.AccessTokenCatalog(identity.UserID, c.GetInt("role"))
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		return
+	}
 	common.ApiSuccess(c, gin.H{
-		"groups":              service.AccessTokenCatalog(identity.UserID, c.GetInt("role")),
+		"groups":              groups,
 		"max_tokens":          service.AccessTokenMaxPerUser,
 		"default_expiry_days": service.AccessTokenDefaultExpiryDays,
 	})
@@ -136,11 +142,17 @@ func CreateAccessToken(c *gin.Context) {
 	}
 	scopes, err := service.NormalizeAccessTokenScopes(identity.UserID, c.GetInt("role"), req.Scopes)
 	switch {
+	case errors.Is(err, service.ErrManagedGroupPATDisabled):
+		writeAccessTokenError(c, http.StatusServiceUnavailable, "FEATURE_DISABLED", "Managed group access tokens are currently disabled.")
+		return
 	case errors.Is(err, service.ErrAccessTokenScopeForbidden):
 		writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_SCOPE_FORBIDDEN", "You cannot grant one or more of these permissions.")
 		return
-	case err != nil:
+	case errors.Is(err, service.ErrAccessTokenScopeInvalid):
 		writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_SCOPE_INVALID", "Select at least one valid permission.")
+		return
+	case err != nil:
+		writeSecurityOperationError(c, err)
 		return
 	}
 	proofContext, err := common.Marshal(service.AccessTokenGenerateContext{Scopes: scopes, ExpiresAt: req.ExpiresAt})
@@ -168,12 +180,24 @@ func CreateAccessToken(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
-	if err := model.CreateUserAccessToken(identity.UserID, token, service.AccessTokenMaxPerUser); err != nil {
-		if errors.Is(err, model.ErrAccessTokenLimit) {
+	err = model.CreateUserAccessTokenChecked(identity.UserID, identity.UserAuthVersion, token, service.AccessTokenMaxPerUser, func(tx *gorm.DB, user *model.User) ([]string, error) {
+		return service.NormalizeAccessTokenScopesInTx(tx, user.Id, user.Role, req.Scopes)
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, model.ErrAccessTokenAuthStale):
+			writeAccessTokenError(c, http.StatusUnauthorized, "AUTH_SESSION_REVOKED", "Unauthorized, not logged in and no access token provided")
+		case errors.Is(err, service.ErrManagedGroupPATDisabled):
+			writeAccessTokenError(c, http.StatusServiceUnavailable, "FEATURE_DISABLED", "Managed group access tokens are currently disabled.")
+		case errors.Is(err, service.ErrAccessTokenScopeForbidden):
+			writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_SCOPE_FORBIDDEN", "You cannot grant one or more of these permissions.")
+		case errors.Is(err, service.ErrAccessTokenScopeInvalid):
+			writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_SCOPE_INVALID", "Select at least one valid permission.")
+		case errors.Is(err, model.ErrAccessTokenLimit):
 			writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_LIMIT", "You can create at most {{count}} access tokens", map[string]any{"count": service.AccessTokenMaxPerUser})
-			return
+		default:
+			writeSecurityOperationError(c, err)
 		}
-		writeSecurityOperationError(c, err)
 		return
 	}
 	recordUserSecurityAudit(c, identity.UserID, "access_token.generate", map[string]any{
@@ -222,11 +246,17 @@ func UpdateAccessToken(c *gin.Context) {
 		}
 		scopes, err = service.NormalizeAccessTokenScopes(identity.UserID, c.GetInt("role"), req.Scopes)
 		switch {
+		case errors.Is(err, service.ErrManagedGroupPATDisabled):
+			writeAccessTokenError(c, http.StatusServiceUnavailable, "FEATURE_DISABLED", "Managed group access tokens are currently disabled.")
+			return
 		case errors.Is(err, service.ErrAccessTokenScopeForbidden):
 			writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_SCOPE_FORBIDDEN", "You cannot grant one or more of these permissions.")
 			return
-		case err != nil:
+		case errors.Is(err, service.ErrAccessTokenScopeInvalid):
 			writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_SCOPE_INVALID", "Select at least one valid permission.")
+			return
+		case err != nil:
+			writeSecurityOperationError(c, err)
 			return
 		}
 		proofContext, err := common.Marshal(service.AccessTokenUpdateContext{TokenID: id, Scopes: scopes})
@@ -238,13 +268,28 @@ func UpdateAccessToken(c *gin.Context) {
 			return
 		}
 	}
-	token, err := model.UpdateUserAccessToken(identity.UserID, id, name, scopes)
-	if errors.Is(err, model.ErrAccessTokenNotFound) {
-		writeAccessTokenError(c, http.StatusNotFound, "ACCESS_TOKEN_NOT_FOUND", model.ErrAccessTokenNotFound.Error())
-		return
+	var validateInTx func(tx *gorm.DB, user *model.User) ([]string, error)
+	if req.Scopes != nil {
+		validateInTx = func(tx *gorm.DB, user *model.User) ([]string, error) {
+			return service.NormalizeAccessTokenScopesInTx(tx, user.Id, user.Role, req.Scopes)
+		}
 	}
+	token, err := model.UpdateUserAccessTokenChecked(identity.UserID, identity.UserAuthVersion, id, name, validateInTx)
 	if err != nil {
-		writeSecurityOperationError(c, err)
+		switch {
+		case errors.Is(err, model.ErrAccessTokenAuthStale):
+			writeAccessTokenError(c, http.StatusUnauthorized, "AUTH_SESSION_REVOKED", "Unauthorized, not logged in and no access token provided")
+		case errors.Is(err, model.ErrAccessTokenNotFound):
+			writeAccessTokenError(c, http.StatusNotFound, "ACCESS_TOKEN_NOT_FOUND", model.ErrAccessTokenNotFound.Error())
+		case errors.Is(err, service.ErrManagedGroupPATDisabled):
+			writeAccessTokenError(c, http.StatusServiceUnavailable, "FEATURE_DISABLED", "Managed group access tokens are currently disabled.")
+		case errors.Is(err, service.ErrAccessTokenScopeForbidden):
+			writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_SCOPE_FORBIDDEN", "You cannot grant one or more of these permissions.")
+		case errors.Is(err, service.ErrAccessTokenScopeInvalid):
+			writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_SCOPE_INVALID", "Select at least one valid permission.")
+		default:
+			writeSecurityOperationError(c, err)
+		}
 		return
 	}
 	if previous == nil {

@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -485,7 +486,8 @@ func TestResponsesInterruptedStreamHealth(t *testing.T) {
 				}
 			}
 			fixture.closeAndWait(t)
-			assertResponsesWSAccounting(t, fixture, []int{1000})
+			assertResponsesWSAccounting(t, fixture, []int{0})
+			assertResponsesWSPendingReview(t, 0)
 			if scenario == "sse client cancel" {
 				keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
 				require.NoError(t, err)
@@ -525,6 +527,19 @@ func assertResponsesWSAccounting(t *testing.T, fixture *responsesWSBillingTest, 
 	assert.Equal(t, charged, fixture.token.UsedQuota)
 	assert.Equal(t, 100000-charged, fixture.user.Quota)
 	assert.Equal(t, charged, fixture.user.UsedQuota)
+}
+
+// assertResponsesWSPendingReview checks that a request settled without upstream
+// usage is logged as pending review instead of being charged from an estimate.
+func assertResponsesWSPendingReview(t *testing.T, index int) {
+	t.Helper()
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).Order("id").Find(&logs).Error)
+	require.Greater(t, len(logs), index)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(logs[index].Other, &other))
+	admin, _ := other["admin_info"].(map[string]any)
+	assert.Equal(t, "pending_review", admin["token_billing_status"])
 }
 
 func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
@@ -742,7 +757,8 @@ func TestResponsesWebSocketDisconnectSettlesDeliveredOutputOnce(t *testing.T) {
 	require.Equal(t, "response.output_text.delta", delta["type"])
 	assert.Equal(t, "hello", delta["delta"])
 	fixture.closeAndWait(t)
-	assertResponsesWSAccounting(t, fixture, []int{1})
+	assertResponsesWSAccounting(t, fixture, []int{0})
+	assertResponsesWSPendingReview(t, 0)
 	keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
 	require.NoError(t, err)
 	assert.Empty(t, keys, "client cancellation must not affect model health")
@@ -883,13 +899,16 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 			delta       bool
 			failed      bool
 			ignored     bool
+			// missingUsage marks a terminal without upstream usage: nothing is
+			// charged and the log is marked pending review.
+			missingUsage bool
 		}{
-			{name: "failed-null-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null,"error":{"code":"server_error","message":"sensitive upstream detail"}}}`, failed: true},
-			{name: "failed-missing-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, failed: true},
+			{name: "failed-null-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null,"error":{"code":"server_error","message":"sensitive upstream detail"}}}`, failed: true, missingUsage: true},
+			{name: "failed-missing-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed"}}`, failed: true, missingUsage: true},
 			{name: "failed-actual-usage", expression: `tier("input", p * 2)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, failed: true},
-			{name: "failed-estimated-output", expression: `tier("output", c * 2000)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null}}`, delta: true, failed: true},
-			{name: "error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`, sseTerminal: `{"type":"error","code":"server_error","message":"Internal server error","param":null,"sequence_number":2}`, failed: true},
-			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, ignored: true},
+			{name: "failed-estimated-output", expression: `tier("output", c * 2000)`, terminal: `{"type":"response.failed","response":{"id":"first","status":"failed","usage":null}}`, delta: true, failed: true, missingUsage: true},
+			{name: "error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`, sseTerminal: `{"type":"error","code":"server_error","message":"Internal server error","param":null,"sequence_number":2}`, failed: true, missingUsage: true},
+			{name: "business-error-after-created", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Input too long"}}`, sseTerminal: `{"type":"error","code":"context_length_exceeded","message":"Input too long","param":null,"sequence_number":2}`, failed: true, ignored: true, missingUsage: true},
 			{name: "completed-at-output-limit", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.incomplete","response":{"id":"first","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`},
 			{name: "completed-zero-fixed", expression: `tier("request", fixed(0.002))`, terminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`},
 		} {
@@ -951,6 +970,9 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 					}
 				}
 				quotas := []int{1000}
+				if tc.missingUsage {
+					quotas[0] = 0
+				}
 				if tc.failed {
 					// The first terminal must complete settlement and middleware before
 					// admitting this immediately following request.
@@ -983,6 +1005,10 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 					}
 				}
 				assert.NotContains(t, logs[0].Other, "sensitive upstream detail")
+				if tc.missingUsage {
+					admin, _ := other["admin_info"].(map[string]any)
+					assert.Equal(t, "pending_review", admin["token_billing_status"])
+				}
 				expectedRequests := int64(len(quotas))
 				if tc.ignored {
 					expectedRequests--
@@ -1112,7 +1138,8 @@ func TestResponsesWebSocketAmbiguousControlErrorClosesAndSettlesOnce(t *testing.
 	require.ErrorAs(t, err, &closeErr, "an unattributed error must close the connection instead of remaining busy")
 	assert.Equal(t, websocket.CloseInternalServerErr, closeErr.Code)
 	fixture.closeAndWait(t)
-	assertResponsesWSAccounting(t, fixture, []int{1000})
+	assertResponsesWSAccounting(t, fixture, []int{0})
+	assertResponsesWSPendingReview(t, 0)
 }
 
 // Every way a session ends sends the client a close frame whose code says
@@ -1134,6 +1161,7 @@ func TestResponsesWebSocketCloseCodes(t *testing.T) {
 		upstreamClose    int
 		drop, waitClient bool
 		timeout          bool
+		missingUsage     bool // the response never carries usage, so nothing is charged
 		end              func(*testing.T, *responsesWSBillingTest)
 		code             int
 		reason           string
@@ -1143,9 +1171,9 @@ func TestResponsesWebSocketCloseCodes(t *testing.T) {
 		{name: "idle upstream goes away", events: []string{completed}, waitClient: true, upstreamClose: websocket.CloseGoingAway, code: websocket.CloseGoingAway, reason: "upstream connection closed"},
 		{name: "idle upstream drops", events: []string{completed}, waitClient: true, drop: true, code: websocket.CloseInternalServerErr, reason: "upstream connection closed"},
 		// A normal upstream close still truncates the active response.
-		{name: "upstream closes mid-response", events: []string{created, delta}, upstreamClose: websocket.CloseNormalClosure, code: websocket.CloseInternalServerErr, reason: "upstream connection closed"},
-		{name: "upstream drops mid-response", events: []string{created, delta}, drop: true, code: websocket.CloseInternalServerErr, reason: "upstream connection closed"},
-		{name: "upstream response times out", events: []string{created}, timeout: true, code: websocket.CloseInternalServerErr, reason: "upstream response timed out", upstreamCode: websocket.CloseInternalServerErr},
+		{name: "upstream closes mid-response", events: []string{created, delta}, missingUsage: true, upstreamClose: websocket.CloseNormalClosure, code: websocket.CloseInternalServerErr, reason: "upstream connection closed"},
+		{name: "upstream drops mid-response", events: []string{created, delta}, missingUsage: true, drop: true, code: websocket.CloseInternalServerErr, reason: "upstream connection closed"},
+		{name: "upstream response times out", events: []string{created}, missingUsage: true, timeout: true, code: websocket.CloseInternalServerErr, reason: "upstream response timed out", upstreamCode: websocket.CloseInternalServerErr},
 		{name: "client closes", events: []string{completed}, end: func(t *testing.T, fixture *responsesWSBillingTest) {
 			require.NoError(t, fixture.client.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second)))
 		}, code: websocket.CloseNormalClosure, upstreamCode: websocket.CloseNormalClosure},
@@ -1211,7 +1239,12 @@ func TestResponsesWebSocketCloseCodes(t *testing.T) {
 			assert.Equal(t, tc.code, closeErr.Code)
 			assert.Equal(t, tc.reason, closeErr.Text)
 			fixture.closeAndWait(t)
-			assertResponsesWSAccounting(t, fixture, []int{1000})
+			if tc.missingUsage {
+				assertResponsesWSAccounting(t, fixture, []int{0})
+				assertResponsesWSPendingReview(t, 0)
+			} else {
+				assertResponsesWSAccounting(t, fixture, []int{1000})
+			}
 			if tc.upstreamCode != 0 {
 				require.Len(t, upstreamCodes, 1)
 				assert.Equal(t, tc.upstreamCode, <-upstreamCodes)
@@ -1309,9 +1342,10 @@ func TestResponsesWebSocketAcceptsCancelAfterControlError(t *testing.T) {
 func TestResponsesWebSocketIgnoresLateErrorForPreviousResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name, firstTerminal, firstTerminalType string
+		firstQuota                             int
 	}{
-		{name: "after completed", firstTerminalType: "response.completed", firstTerminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`},
-		{name: "after error", firstTerminalType: "error", firstTerminal: `{"type":"error","response_id":"first","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`},
+		{name: "after completed", firstQuota: 1000, firstTerminalType: "response.completed", firstTerminal: `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`},
+		{name: "after error", firstQuota: 0, firstTerminalType: "error", firstTerminal: `{"type":"error","response_id":"first","status":500,"error":{"type":"server_error","code":"server_error","message":"Internal server error"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
@@ -1342,7 +1376,10 @@ func TestResponsesWebSocketIgnoresLateErrorForPreviousResponse(t *testing.T) {
 			require.Equal(t, "response.created", created["type"], "the late error must not reach the client or end the request: %v", created)
 			assert.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
 			fixture.closeAndWait(t)
-			assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
+			assertResponsesWSAccounting(t, fixture, []int{tc.firstQuota, 1000})
+			if tc.firstQuota == 0 {
+				assertResponsesWSPendingReview(t, 0)
+			}
 		})
 	}
 }
@@ -1427,4 +1464,758 @@ func TestResponsesWebSocketPreRoutingRejectionsFollowHealthClassification(t *tes
 			assert.Zero(t, successes)
 		})
 	}
+}
+
+// TestResponsesDataMaskingDetectOnlyCountsMatches covers stage-1 data masking
+// end to end: a marked token under mode=detect gets per-category counts in its
+// consume log while the upstream still receives the original text and the
+// charge is unchanged. Requests from an unmarked token carry no report.
+func TestResponsesDataMaskingDetectOnlyCountsMatches(t *testing.T) {
+	// Valid 1x1 transparent PNG data URL inside a protocol-whitelisted input_image item.
+	const validPNGDataURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
+	const mixedInput = `[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"` + validPNGDataURL + `"}]},{"type":"function_call_output","call_id":"call_1","output":{"contact":"alice@corp.com","nested":{"key":"sk-abcdefghijklmnopqrstuvwxyz","phone":"13812345678"}}}]`
+	const samples = "contact alice@corp.com, key sk-abcdefghijklmnopqrstuvwxyz, phone 13812345678"
+	// Response ids must differ per request: the gateway ignores terminal events
+	// for an id that already completed on the same connection.
+	extractEmailToken := func(payload string) string {
+		if idx := strings.Index(payload, "[EMAIL_"); idx >= 0 && idx+16 <= len(payload) {
+			return payload[idx : idx+16]
+		}
+		if strings.Contains(payload, "alice@corp.com") {
+			return "alice@corp.com"
+		}
+		return "none"
+	}
+	eventsFor := func(id, replyEmail string) []string {
+		return []string{
+			fmt.Sprintf(`{"type":"response.created","response":{"id":"%s","status":"in_progress"}}`, id),
+			fmt.Sprintf(`{"type":"response.output_text.delta","item_id":"msg_%s","output_index":0,"content_index":0,"delta":"reply %s"}`, id, replyEmail),
+			fmt.Sprintf(`{"type":"response.completed","response":{"id":"%s","status":"completed","model":"ws-billing","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply %s"}]}],"usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`, id, replyEmail),
+		}
+	}
+	upstreamBodies := make(chan string, 7)
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.0005))`, func(ws *websocket.Conn, _ *http.Request) {
+		for index := 1; ; index++ {
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			bodyStr := string(data)
+			upstreamBodies <- bodyStr
+			replyEmail := extractEmailToken(bodyStr)
+			for _, event := range eventsFor(fmt.Sprintf("resp_ws_%d", index), replyEmail) {
+				if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(event))) {
+					return
+				}
+			}
+		}
+	})
+	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		bodyStr := string(body)
+		upstreamBodies <- bodyStr
+		replyEmail := extractEmailToken(bodyStr)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range eventsFor("resp_http", replyEmail) {
+			_, _ = fmt.Fprintf(w, "event: response.chunk\ndata: %s\n\n", event)
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}
+	require.NoError(t, model.DB.AutoMigrate(&model.Option{}, &model.AuditLog{}))
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
+	require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{
+		"data_masking_setting.mode":               "replace",
+		"data_masking_setting.replace_categories": `["email","phone","secret_prefix"]`,
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{
+			"data_masking_setting.mode":       "off",
+			"data_masking_setting.all_tokens": "false",
+		}))
+	})
+
+	createOverWebSocket := func(input string) string {
+		t.Helper()
+		require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":`+input+`}`)))
+		var stream strings.Builder
+		for {
+			evt := readResponsesWSTestEvent(t, fixture.client)
+			encoded, _ := common.Marshal(evt)
+			stream.Write(encoded)
+			require.NotEqual(t, "error", evt["type"], "unexpected WS error event: %s", string(encoded))
+			if evt["type"] == "response.completed" {
+				break
+			}
+		}
+		return stream.String()
+	}
+	sendHTTP := func() string {
+		t.Helper()
+		request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":`+mixedInput+`,"stream":true}`))
+		require.NoError(t, err)
+		request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+		request.Header.Set("Content-Type", "application/json")
+		response, err := (&http.Client{Timeout: 3 * time.Second}).Do(request)
+		require.NoError(t, err)
+		respBytes, err := io.ReadAll(response.Body)
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		select {
+		case <-fixture.httpDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("HTTP request did not finish")
+		}
+		return string(respBytes)
+	}
+	setTokenMaskingMode := func(mode string) {
+		t.Helper()
+		require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", fixture.token.Id).Updates(map[string]any{
+			"data_masking_mode":    mode,
+			"data_masking_enabled": mode == model.TokenDataMaskingModeEnabled,
+		}).Error)
+	}
+
+	// 1. Channel explicitly authorized as trusted_plaintext (Branch A):
+	// even with replace mode and a marked token, neither detection nor replacement runs.
+	fixture.channel.SetSetting(dto.ChannelSettings{
+		ResponsesWebSocketEnabled: true,
+		DataMaskingPolicy:         dto.ChannelDataMaskingPolicyTrustedPlaintext,
+	})
+	require.NoError(t, fixture.channel.Update())
+	model.InitChannelCache()
+	setTokenMaskingMode(model.TokenDataMaskingModeEnabled)
+	createOverWebSocket(mixedInput)
+
+	// Switch channel to required protection; reset token to inherit and mode to detect.
+	fixture.channel.SetSetting(dto.ChannelSettings{
+		ResponsesWebSocketEnabled: true,
+		DataMaskingEnabled:        true,
+		DataMaskingPolicy:         dto.ChannelDataMaskingPolicyRequired,
+	})
+	require.NoError(t, fixture.channel.Update())
+	model.InitChannelCache()
+	setTokenMaskingMode(model.TokenDataMaskingModeInherit)
+	require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{"data_masking_setting.mode": "detect"}))
+
+	// 2. Inherit token on an enabled channel carries no report when all_tokens=false.
+	createOverWebSocket(`"` + samples + `"`)
+
+	// 3 & 4. Root marks the token enabled; detect mode counts over both WS and HTTP.
+	setTokenMaskingMode(model.TokenDataMaskingModeEnabled)
+	createOverWebSocket(mixedInput)
+	sendHTTP()
+
+	// 5 & 6. Switch to replace mode: both WS and HTTP upstreams receive placeholders
+	// while verified raster input_image passes intact, and downstream clients unmask.
+	require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{
+		"data_masking_setting.mode":               "replace",
+		"data_masking_setting.replace_categories": `["email","phone","secret_prefix"]`,
+	}))
+	wsReplaceClientStream := createOverWebSocket(mixedInput)
+	assert.Contains(t, wsReplaceClientStream, "reply alice@corp.com")
+	assert.NotContains(t, wsReplaceClientStream, "[EMAIL_")
+	httpReplaceClientStream := sendHTTP()
+	assert.Contains(t, httpReplaceClientStream, "reply alice@corp.com")
+	assert.NotContains(t, httpReplaceClientStream, "[EMAIL_")
+
+	// 7. Inherit token STILL replaces on a required channel when all_tokens=true.
+	setTokenMaskingMode(model.TokenDataMaskingModeInherit)
+	require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{"data_masking_setting.all_tokens": "true"}))
+	httpAllTokensStream := sendHTTP()
+	assert.Contains(t, httpAllTokensStream, "reply alice@corp.com")
+	assert.NotContains(t, httpAllTokensStream, "[EMAIL_")
+	fixture.closeAndWait(t)
+
+	rawSamples := []string{"alice@corp.com", "sk-abcdefghijklmnopqrstuvwxyz", "13812345678"}
+	for i := range 4 {
+		body := <-upstreamBodies
+		if i != 1 {
+			assert.Contains(t, body, validPNGDataURL, "unmasked/detect calls must preserve media")
+		}
+		for _, sample := range rawSamples {
+			assert.Contains(t, body, sample, "trusted_plaintext or detect mode must not alter the upstream request")
+		}
+	}
+	for range 3 {
+		body := <-upstreamBodies
+		assert.Contains(t, body, validPNGDataURL, "replace mode must preserve verified raster image")
+		assert.Contains(t, body, "[EMAIL_")
+		assert.Contains(t, body, "[SECRET_")
+		assert.Contains(t, body, "[PHONE_")
+		for _, sample := range rawSamples {
+			assert.NotContains(t, body, sample, "replace mode must redact sensitive values before forwarding upstream")
+		}
+	}
+
+	assertResponsesWSAccounting(t, fixture, []int{250, 250, 250, 250, 250, 250, 250})
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeConsume).Order("id").Find(&logs).Error)
+	require.Len(t, logs, 7)
+	assert.NotContains(t, logs[0].Other, "data_masking", "trusted_plaintext channel skips masking")
+	assert.NotContains(t, logs[1].Other, "data_masking", "an inherit token carries no report when all_tokens is false")
+	for idx, entry := range logs[2:] {
+		var other struct {
+			AdminInfo struct {
+				DataMasking *struct {
+					Mode              string         `json:"mode"`
+					Hits              map[string]int `json:"hits"`
+					Replaced          int            `json:"replaced"`
+					Errors            map[string]int `json:"errors"`
+					Truncated         bool           `json:"truncated"`
+					Partial           bool           `json:"partial"`
+					HasUnscannedImage bool           `json:"has_unscanned_image"`
+				} `json:"data_masking"`
+			} `json:"admin_info"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(entry.Other, &other))
+		require.NotNil(t, other.AdminInfo.DataMasking, entry.Other)
+		if idx < 2 {
+			assert.Equal(t, "detect", other.AdminInfo.DataMasking.Mode)
+			assert.Zero(t, other.AdminInfo.DataMasking.Replaced)
+			assert.True(t, other.AdminInfo.DataMasking.Partial, "detect mode marks image media as partial")
+		} else {
+			assert.Equal(t, "replace", other.AdminInfo.DataMasking.Mode)
+			assert.Equal(t, 3, other.AdminInfo.DataMasking.Replaced)
+			assert.False(t, other.AdminInfo.DataMasking.Partial, "verified raster input_image skips cleanly without Partial")
+			assert.True(t, other.AdminInfo.DataMasking.HasUnscannedImage, "verified raster image records has_unscanned_image")
+		}
+		assert.Equal(t, map[string]int{"email": 1, "phone": 1, "secret_prefix": 1}, other.AdminInfo.DataMasking.Hits)
+		assert.Empty(t, other.AdminInfo.DataMasking.Errors)
+		assert.False(t, other.AdminInfo.DataMasking.Truncated)
+		for _, sample := range rawSamples {
+			assert.Contains(t, entry.Other, sample, "admin_info.data_masking.items retains full matched previews for admin review")
+		}
+	}
+}
+
+func TestResponsesWSZeroDialOnRejectMidConnRevokeAndSSEJsonError(t *testing.T) {
+	var upstreamWSDials atomic.Int32
+	upstreamBodies := make(chan string, 4)
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.0005))`, func(ws *websocket.Conn, _ *http.Request) {
+		upstreamWSDials.Add(1)
+		for index := 1; ; index++ {
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			bodyStr := string(data)
+			upstreamBodies <- bodyStr
+			events := []string{
+				fmt.Sprintf(`{"type":"response.created","response":{"id":"resp_sec_%d","status":"in_progress"}}`, index),
+				fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_sec_%d","status":"completed","model":"ws-billing","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}`, index),
+			}
+			for _, evt := range events {
+				if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(evt))) {
+					return
+				}
+			}
+		}
+	})
+	var httpUpstreamHits atomic.Int32
+	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+		httpUpstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}
+	require.NoError(t, model.DB.AutoMigrate(&model.Option{}, &model.AuditLog{}))
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		_ = model.UpdateRequestPolicyOptions(map[string]string{
+			"data_masking_setting.mode":       "off",
+			"data_masking_setting.all_tokens": "false",
+		})
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
+	fixture.channel.SetSetting(dto.ChannelSettings{
+		ResponsesWebSocketEnabled: true,
+		DataMaskingEnabled:        true,
+		DataMaskingPolicy:         dto.ChannelDataMaskingPolicyRequired,
+	})
+	require.NoError(t, fixture.channel.Update())
+	model.InitChannelCache()
+	require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{
+		"data_masking_setting.mode":               "replace",
+		"data_masking_setting.all_tokens":         "true",
+		"data_masking_setting.replace_categories": `["email","phone","secret_prefix"]`,
+	}))
+
+	// 1. WS frame with ambiguous glued email -> 422 error event, ZERO upstream dials, zero raw email echoed, connection stays open.
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"contact carol@qq.com123 please"}`)))
+	errEvt := readResponsesWSTestEvent(t, fixture.client)
+	assert.Equal(t, "error", errEvt["type"])
+	encodedErr, _ := common.Marshal(errEvt)
+	assert.Contains(t, string(encodedErr), "DATA_MASKING_AMBIGUOUS_EMAIL")
+	assert.NotContains(t, string(encodedErr), "carol@qq.com123")
+	assert.Zero(t, upstreamWSDials.Load(), "rejected WS frame must perform ZERO upstream dials")
+
+	// 2. WS frame with SVG data URL -> 422 DATA_MASKING_UNSUPPORTED_PROTOCOL, still ZERO upstream dials.
+	svgB64 := "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg=="
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/svg+xml;base64,`+svgB64+`"}]}]}`)))
+	svgErrEvt := readResponsesWSTestEvent(t, fixture.client)
+	assert.Equal(t, "error", svgErrEvt["type"])
+	encodedSVGErr, _ := common.Marshal(svgErrEvt)
+	assert.Contains(t, string(encodedSVGErr), "DATA_MASKING_UNSUPPORTED_PROTOCOL")
+	assert.Zero(t, upstreamWSDials.Load(), "SVG rejection must perform ZERO upstream dials")
+
+	// 3. Grant exempt via UpdateWithDataMaskingPolicy (invalidates Redis cache) -> frame 3 sends plaintext;
+	// then revoke exempt -> inherit in primary DB WITHOUT clearing Redis (simulating Redis invalidation failure)
+	// on the SAME open WS connection -> frame 4 MUST immediately enforce masking via primary-DB authoritative check!
+	prevExplicitExemption := common.IsDataMaskingExplicitExemptionEnabled()
+	common.SetDataMaskingExplicitExemptionEnabled(true)
+	t.Cleanup(func() { common.SetDataMaskingExplicitExemptionEnabled(prevExplicitExemption) })
+	require.NoError(t, model.DB.First(fixture.token, fixture.token.Id).Error)
+	_, _, err := fixture.token.UpdateWithDataMaskingPolicy(model.TokenDataMaskingModeExempt, model.SecurityAuditContext{
+		ActorUserId: 1,
+		ActorRole:   common.RoleRootUser,
+		AuthMethod:  "session",
+	})
+	require.NoError(t, err)
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"contact alice@acme-partner.com"}`)))
+	for {
+		evt := readResponsesWSTestEvent(t, fixture.client)
+		require.NotEqual(t, "error", evt["type"])
+		if evt["type"] == "response.completed" {
+			break
+		}
+	}
+	assert.Equal(t, int32(1), upstreamWSDials.Load())
+	assert.Contains(t, <-upstreamBodies, "alice@acme-partner.com")
+
+	// Revoke exempt -> inherit directly in primary DB while stale "exempt" hash remains in Redis!
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", fixture.token.Id).Updates(map[string]any{
+		"data_masking_mode":    model.TokenDataMaskingModeInherit,
+		"data_masking_enabled": false,
+	}).Error)
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"contact alice@acme-partner.com"}`)))
+	for {
+		evt := readResponsesWSTestEvent(t, fixture.client)
+		require.NotEqual(t, "error", evt["type"])
+		if evt["type"] == "response.completed" {
+			break
+		}
+	}
+	revokedBody := <-upstreamBodies
+	assert.Contains(t, revokedBody, "[EMAIL_")
+	assert.NotContains(t, revokedBody, "alice@acme-partner.com", "revoking exempt must take effect on the very next WS frame")
+
+	// 4. HTTP SSE (stream=true) first-hop rejection returns HTTP 422 application/json (NOT text/event-stream) with 0 upstream hits.
+	sseReq, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","stream":true,"input":"contact carol@qq.com123 please"}`))
+	require.NoError(t, err)
+	sseReq.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+	sseReq.Header.Set("Content-Type", "application/json")
+	sseResp, err := (&http.Client{Timeout: 3 * time.Second}).Do(sseReq)
+	require.NoError(t, err)
+	sseBody, err := io.ReadAll(sseResp.Body)
+	require.NoError(t, err)
+	require.NoError(t, sseResp.Body.Close())
+	assert.Equal(t, http.StatusUnprocessableEntity, sseResp.StatusCode)
+	assert.Contains(t, sseResp.Header.Get("Content-Type"), "application/json")
+	assert.NotContains(t, sseResp.Header.Get("Content-Type"), "text/event-stream")
+	assert.Contains(t, string(sseBody), "DATA_MASKING_AMBIGUOUS_EMAIL")
+	assert.NotContains(t, string(sseBody), "carol@qq.com123")
+	assert.Zero(t, httpUpstreamHits.Load(), "rejected SSE request must never hit upstream")
+
+	// 5. Realtime WebSocket under DecisionProtected rejects HTTP 422 BEFORE WebSocket upgrade.
+	rtEngine := gin.New()
+	rtEngine.GET("/v1/realtime", func(c *gin.Context) {
+		common.SetContextKey(c, constant.ContextKeyTokenId, fixture.token.Id)
+		common.SetContextKey(c, constant.ContextKeyDataMaskingMode, model.TokenDataMaskingModeInherit)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "ws-billing")
+		Relay(c, types.RelayFormatOpenAIRealtime)
+	})
+	rtRec := httptest.NewRecorder()
+	rtReq := httptest.NewRequest(http.MethodGet, "/v1/realtime?model=ws-billing", nil)
+	rtEngine.ServeHTTP(rtRec, rtReq)
+	assert.Equal(t, http.StatusUnprocessableEntity, rtRec.Code)
+	assert.Contains(t, rtRec.Body.String(), "DATA_MASKING_UNSUPPORTED_PROTOCOL")
+
+	fixture.closeAndWait(t)
+}
+
+func TestChannelBillByMappedModelAcrossTransportsModesAndRetries(t *testing.T) {
+	type observedCall struct {
+		Authorization string
+		Model         string
+		Transport     string
+	}
+	observedCalls := make(chan observedCall, 16)
+	var failMappedHTTP atomic.Bool
+
+	fixture := newResponsesWSBillingTest(t, `tier("base", p * 2)`, func(ws *websocket.Conn, r *http.Request) {
+		for index := 1; ; index++ {
+			_, data, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			var event struct {
+				Model string `json:"model"`
+			}
+			if !assert.NoError(t, common.Unmarshal(data, &event)) {
+				return
+			}
+			observedCalls <- observedCall{
+				Authorization: r.Header.Get("Authorization"),
+				Model:         event.Model,
+				Transport:     "ws",
+			}
+			terminal := fmt.Sprintf(`{"type":"response.completed","response":{"id":"ws_resp_%d","status":"completed","model":%q,"output":[],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":400},"output_tokens":100,"total_tokens":1100}}}`, index, event.Model)
+			if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(terminal))) {
+				return
+			}
+		}
+	})
+
+	prevCountToken := constant.CountToken
+	prevRetryTimes := common.RetryTimes
+	prevDataExport := common.DataExportEnabled
+	prevModelRatio := ratio_setting.ModelRatio2JSONString()
+	prevCompRatio := ratio_setting.CompletionRatio2JSONString()
+	prevCacheRatio := ratio_setting.CacheRatio2JSONString()
+	constant.CountToken = true
+	common.RetryTimes = 1
+	common.DataExportEnabled = true
+	model.CacheQuotaDataLock.Lock()
+	model.CacheQuotaData = make(map[string]*model.QuotaData)
+	model.CacheQuotaDataLock.Unlock()
+	t.Cleanup(func() {
+		model.CacheQuotaDataLock.Lock()
+		model.CacheQuotaData = make(map[string]*model.QuotaData)
+		model.CacheQuotaDataLock.Unlock()
+		constant.CountToken = prevCountToken
+		common.RetryTimes = prevRetryTimes
+		common.DataExportEnabled = prevDataExport
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(prevModelRatio))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(prevCompRatio))
+		require.NoError(t, ratio_setting.UpdateCacheRatioByJSONString(prevCacheRatio))
+	})
+	require.NoError(t, model.DB.AutoMigrate(&model.QuotaData{}, &model.QuotaDataFlushBatch{}))
+
+	// Production-like pricing setup (QuotaPerUnit = 500,000):
+	// - gpt-6-astra (tiered_expr $10/$1/$50): 600*10 + 400*1 + 100*50 = 11,400 -> 5700 quota
+	// - gpt-5.6-sol (legacy ratio 2.5 / completion 6 / cache 0.1): (600 + 400*0.1 + 100*6) * 2.5 = 3100 quota
+	// - gpt-6.1-sol (tiered_expr $2/$0.1/$10): 600*2 + 400*0.1 + 100*10 = 2,240 -> 1120 quota
+	exprBytes, err := common.Marshal(map[string]string{
+		"gpt-6-astra": `tier("base", p * 10 + cr * 1 + c * 50)`,
+		"gpt-6.1-sol": `tier("base", p * 2 + cr * 0.1 + c * 10)`,
+	})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode":    `{"gpt-6-astra":"tiered_expr","gpt-6.1-sol":"tiered_expr"}`,
+		"billing_setting.billing_expr":    string(exprBytes),
+		"group_ratio_setting.group_ratio": `{"default":1}`,
+	}))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-5.6-sol":2.5}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"gpt-5.6-sol":6}`))
+	require.NoError(t, ratio_setting.UpdateCacheRatioByJSONString(`{"gpt-5.6-sol":0.1}`))
+
+	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+		body, readErr := io.ReadAll(r.Body)
+		if !assert.NoError(t, readErr) {
+			return
+		}
+		var req struct {
+			Model string `json:"model"`
+		}
+		if !assert.NoError(t, common.Unmarshal(body, &req)) {
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		observedCalls <- observedCall{Authorization: auth, Model: req.Model, Transport: "http"}
+		if failMappedHTTP.Load() && strings.HasPrefix(auth, "Bearer upstream-") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"mapped upstream error","type":"server_error"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"http_resp","object":"response","status":"completed","model":%q,"output":[],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":400},"output_tokens":100,"total_tokens":1100}}`, req.Model)
+	}
+
+	var failNativeHTTP atomic.Bool
+	nativeUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, readErr := io.ReadAll(r.Body)
+		if !assert.NoError(t, readErr) {
+			return
+		}
+		var req struct {
+			Model string `json:"model"`
+		}
+		if !assert.NoError(t, common.Unmarshal(body, &req)) {
+			return
+		}
+		observedCalls <- observedCall{Authorization: r.Header.Get("Authorization"), Model: req.Model, Transport: "http-native"}
+		if failNativeHTTP.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"native upstream error","type":"server_error"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"native_resp","object":"response","status":"completed","model":%q,"output":[],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":400},"output_tokens":100,"total_tokens":1100}}`, req.Model)
+	}))
+	t.Cleanup(nativeUpstream.Close)
+
+	modelMapping := `{"gpt-6-astra":"gpt-6.1-sol","gpt-5.6-sol":"gpt-6.1-sol"}`
+	mappedPriority := int64(20)
+	fixture.channel.Models = "gpt-6-astra,gpt-5.6-sol,gpt-6.1-sol"
+	fixture.channel.ModelMapping = &modelMapping
+	fixture.channel.Priority = &mappedPriority
+	fixture.channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true, BillByMappedModel: false})
+	require.NoError(t, model.DB.Save(fixture.channel).Error)
+	require.NoError(t, model.DB.Where("channel_id = ?", fixture.channel.Id).Delete(&model.Ability{}).Error)
+	for _, modelName := range []string{"gpt-6-astra", "gpt-5.6-sol", "gpt-6.1-sol"} {
+		require.NoError(t, model.DB.Create(&model.Ability{
+			ChannelId: fixture.channel.Id,
+			Model:     modelName,
+			Group:     "default",
+			Enabled:   true,
+			Priority:  &mappedPriority,
+		}).Error)
+	}
+
+	nativePriority := int64(10)
+	nativeChannel := &model.Channel{
+		Name:     "responses-native-fallback",
+		Key:      "native-key",
+		Status:   common.ChannelStatusEnabled,
+		Type:     constant.ChannelTypeOpenAI,
+		Group:    "default",
+		Models:   "gpt-6-astra,gpt-5.6-sol",
+		BaseURL:  &nativeUpstream.URL,
+		Priority: &nativePriority,
+	}
+	nativeChannel.SetSetting(dto.ChannelSettings{BillByMappedModel: false})
+	require.NoError(t, model.DB.Create(nativeChannel).Error)
+	for _, modelName := range []string{"gpt-6-astra", "gpt-5.6-sol"} {
+		require.NoError(t, model.DB.Create(&model.Ability{
+			ChannelId: nativeChannel.Id,
+			Model:     modelName,
+			Group:     "default",
+			Enabled:   true,
+			Priority:  &nativePriority,
+		}).Error)
+	}
+	t.Cleanup(func() {
+		require.NoError(t, model.DB.Where("token_id = ?", fixture.token.Id).Delete(&model.QuotaData{}).Error)
+		require.NoError(t, model.DB.Where("channel_id = ?", nativeChannel.Id).Delete(&model.Ability{}).Error)
+		require.NoError(t, model.DB.Delete(nativeChannel).Error)
+	})
+
+	longPrompt := strings.Repeat("hello ", 500)
+	postHTTP := func(modelName string) (int, string) {
+		payload := fmt.Sprintf(`{"model":%q,"input":%q}`, modelName, longPrompt)
+		req, reqErr := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(payload))
+		require.NoError(t, reqErr)
+		req.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := http.DefaultClient.Do(req)
+		require.NoError(t, doErr)
+		defer resp.Body.Close()
+		respBody, readErr := io.ReadAll(resp.Body)
+		require.NoError(t, readErr)
+		if resp.StatusCode != http.StatusUnauthorized {
+			select {
+			case <-fixture.httpDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for HTTP relay handler completion")
+			}
+		}
+		return resp.StatusCode, string(respBody)
+	}
+
+	setTokenQuota := func(remain int) {
+		var fresh model.Token
+		require.NoError(t, model.DB.First(&fresh, fixture.token.Id).Error)
+		fresh.RemainQuota = remain
+		fresh.Status = common.TokenStatusEnabled
+		require.NoError(t, fresh.Update())
+		*fixture.token = fresh
+	}
+	updateMappedChannelSetting := func(settingVal dto.ChannelSettings) {
+		fixture.channel.SetSetting(settingVal)
+		require.NoError(t, model.DB.Model(fixture.channel).Update("setting", fixture.channel.Setting).Error)
+	}
+
+	nextCall := func() observedCall {
+		t.Helper()
+		select {
+		case c := <-observedCalls:
+			return c
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for upstream call")
+			return observedCall{}
+		}
+	}
+
+	// 1. Default (BillByMappedModel=false): mapped upstream model still bills at OriginModelName (gpt-6-astra = 5700).
+	setTokenQuota(50000)
+	status, body := postHTTP("gpt-6-astra")
+	require.Equal(t, http.StatusOK, status, body)
+	call := nextCall()
+	assert.Equal(t, "gpt-6.1-sol", call.Model)
+
+	// 2. BillByMappedModel=true + PassThroughBodyEnabled=true: body pass-through skips model_mapping, so billing stays at 5700.
+	updateMappedChannelSetting(dto.ChannelSettings{
+		ResponsesWebSocketEnabled: true,
+		BillByMappedModel:         true,
+		PassThroughBodyEnabled:    true,
+	})
+	status, body = postHTTP("gpt-6-astra")
+	require.Equal(t, http.StatusOK, status, body)
+	call = nextCall()
+	assert.Equal(t, "gpt-6-astra", call.Model)
+
+	// 3. BillByMappedModel=true (normal): low-balance token (1500 < ~2500 native pre-consume, >= ~500 mapped pre-consume)
+	//    is accepted on Attempt 0 and settles at gpt-6.1-sol (1120), for both tiered_expr (gpt-6-astra) and legacy (gpt-5.6-sol).
+	updateMappedChannelSetting(dto.ChannelSettings{
+		ResponsesWebSocketEnabled: true,
+		BillByMappedModel:         true,
+	})
+	setTokenQuota(1500)
+	status, body = postHTTP("gpt-6-astra")
+	require.Equal(t, http.StatusOK, status, body)
+	call = nextCall()
+	assert.Equal(t, "gpt-6.1-sol", call.Model)
+
+	setTokenQuota(20000)
+	status, body = postHTTP("gpt-5.6-sol")
+	require.Equal(t, http.StatusOK, status, body)
+	call = nextCall()
+	assert.Equal(t, "gpt-6.1-sol", call.Model)
+
+	// 4. Responses WebSocket persistent connection (initial + reused locked channel) bills both turns at mapped gpt-6.1-sol (1120).
+	for idx := range 2 {
+		wsPayload := fmt.Sprintf(`{"type":"response.create","model":"gpt-6-astra","input":%q}`, longPrompt)
+		require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(wsPayload)))
+		require.NoError(t, fixture.client.SetReadDeadline(time.Now().Add(3*time.Second)))
+		_, wsResp, wsErr := fixture.client.ReadMessage()
+		require.NoError(t, wsErr)
+		require.Contains(t, string(wsResp), fmt.Sprintf(`"id":"ws_resp_%d"`, idx+1))
+		call = nextCall()
+		assert.Equal(t, "ws", call.Transport)
+		assert.Equal(t, "gpt-6.1-sol", call.Model)
+	}
+
+	// 5a. Cross-channel retry (mapped cheap channel fails 500 -> unmapped legacy channel for gpt-5.6-sol):
+	//     First verify 403 insufficient token quota when token covers mapped (~500) but NOT native legacy (~1250), refunding cleanly.
+	failMappedHTTP.Store(true)
+	require.NoError(t, model.DB.First(fixture.user, fixture.user.Id).Error)
+	walletBeforeReject := fixture.user.Quota
+	setTokenQuota(700)
+	status, body = postHTTP("gpt-5.6-sol")
+	assert.Equal(t, http.StatusForbidden, status, body)
+	call = nextCall()
+	assert.Equal(t, "gpt-6.1-sol", call.Model)
+	require.Eventually(t, func() bool {
+		if model.DB.First(fixture.user, fixture.user.Id).Error != nil {
+			return false
+		}
+		if model.DB.First(fixture.token, fixture.token.Id).Error != nil {
+			return false
+		}
+		return fixture.user.Quota == walletBeforeReject && fixture.token.RemainQuota == 700
+	}, 2*time.Second, 10*time.Millisecond, "failed retry reservation top-up must refund Attempt 0 reservation")
+
+	//     Now give sufficient quota: Attempt 0 (gpt-6.1-sol tiered_expr) -> Attempt 1 (gpt-5.6-sol legacy) settles at 3100!
+	setTokenQuota(20000)
+	status, body = postHTTP("gpt-5.6-sol")
+	require.Equal(t, http.StatusOK, status, body)
+	call = nextCall()
+	assert.Equal(t, "gpt-6.1-sol", call.Model)
+	call = nextCall()
+	assert.Equal(t, "http-native", call.Transport)
+	assert.Equal(t, "gpt-5.6-sol", call.Model)
+	failMappedHTTP.Store(false)
+
+	// 5b. Reverse cross-channel retry (expensive native channel priority raised to 30 fails 500 -> mapped cheap channel settles at 1120 and refunds excess).
+	highPriority := int64(30)
+	require.NoError(t, model.DB.Model(nativeChannel).Update("priority", highPriority).Error)
+	require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ?", nativeChannel.Id).Update("priority", highPriority).Error)
+	failNativeHTTP.Store(true)
+
+	require.NoError(t, model.DB.First(fixture.user, fixture.user.Id).Error)
+	walletBeforeReverse := fixture.user.Quota
+	setTokenQuota(10000)
+	status, body = postHTTP("gpt-6-astra")
+	require.Equal(t, http.StatusOK, status, body)
+	call = nextCall()
+	assert.Equal(t, "http-native", call.Transport)
+	assert.Equal(t, "gpt-6-astra", call.Model)
+	call = nextCall()
+	assert.Equal(t, "http", call.Transport)
+	assert.Equal(t, "gpt-6.1-sol", call.Model)
+
+	require.NoError(t, model.DB.First(fixture.user, fixture.user.Id).Error)
+	require.NoError(t, model.DB.First(fixture.token, fixture.token.Id).Error)
+	assert.Equal(t, walletBeforeReverse-1120, fixture.user.Quota)
+	assert.Equal(t, 10000-1120, fixture.token.RemainQuota)
+
+	// Verify consume logs and QuotaData dashboard attribution across all 8 settled requests.
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("type = ? AND token_id = ?", model.LogTypeConsume, fixture.token.Id).Order("id").Find(&logs).Error)
+	require.Len(t, logs, 8)
+
+	type expectedLog struct {
+		modelName   string
+		originModel string
+		billingMode string
+		quota       int
+	}
+	expected := []expectedLog{
+		{modelName: "gpt-6-astra", originModel: "gpt-6-astra", billingMode: "tiered_expr", quota: 5700},
+		{modelName: "gpt-6-astra", originModel: "gpt-6-astra", billingMode: "tiered_expr", quota: 5700},
+		{modelName: "gpt-6.1-sol", originModel: "gpt-6-astra", billingMode: "tiered_expr", quota: 1120},
+		{modelName: "gpt-6.1-sol", originModel: "gpt-5.6-sol", billingMode: "tiered_expr", quota: 1120},
+		{modelName: "gpt-6.1-sol", originModel: "gpt-6-astra", billingMode: "tiered_expr", quota: 1120},
+		{modelName: "gpt-6.1-sol", originModel: "gpt-6-astra", billingMode: "tiered_expr", quota: 1120},
+		{modelName: "gpt-5.6-sol", originModel: "", billingMode: "", quota: 3100},
+		{modelName: "gpt-6.1-sol", originModel: "gpt-6-astra", billingMode: "tiered_expr", quota: 1120},
+	}
+
+	for i, want := range expected {
+		assert.Equal(t, want.modelName, logs[i].ModelName, "log %d model_name", i)
+		assert.Equal(t, want.quota, logs[i].Quota, "log %d quota", i)
+		var other struct {
+			OriginModelName string `json:"origin_model_name"`
+			BillingMode     string `json:"billing_mode"`
+			AdminInfo       struct {
+				BillingModel string `json:"billing_model"`
+			} `json:"admin_info"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(logs[i].Other, &other))
+		assert.Equal(t, want.originModel, other.OriginModelName, "log %d origin_model_name", i)
+		assert.Equal(t, want.billingMode, other.BillingMode, "log %d billing_mode", i)
+		if want.originModel != "" && want.modelName != want.originModel {
+			assert.Equal(t, want.modelName, other.AdminInfo.BillingModel, "log %d admin_info.billing_model", i)
+		} else {
+			assert.Empty(t, other.AdminInfo.BillingModel, "log %d admin_info.billing_model", i)
+		}
+	}
+
+	model.SaveQuotaDataCache()
+	var quotaRows []model.QuotaData
+	require.NoError(t, model.DB.Where("user_id = ?", fixture.user.Id).Find(&quotaRows).Error)
+	quotaByModel := map[string]int{}
+	for _, row := range quotaRows {
+		quotaByModel[row.ModelName] += row.Quota
+	}
+	assert.Equal(t, map[string]int{
+		"gpt-6-astra": 11400,
+		"gpt-6.1-sol": 5600,
+		"gpt-5.6-sol": 3100,
+	}, quotaByModel)
 }

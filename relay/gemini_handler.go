@@ -115,7 +115,11 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			}
 		}
 
-		logger.LogDebug(c, "Gemini request body: %s", jsonData)
+		if service.ShouldSuppressPlaintextLogs(c) {
+			logger.LogDebug(c, "Gemini request body suppressed under data masking policy: bytes=%d", len(jsonData))
+		} else {
+			logger.LogDebug(c, "Gemini request body: %s", jsonData)
+		}
 
 		body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 		if err != nil {
@@ -223,7 +227,11 @@ func GeminiEmbeddingHandler(c *gin.Context, info *relaycommon.RelayInfo) (newAPI
 			return newAPIErrorFromParamOverride(err)
 		}
 	}
-	logger.LogDebug(c, "Gemini embedding request body: %s", jsonData)
+	if service.ShouldSuppressPlaintextLogs(c) {
+		logger.LogDebug(c, "Gemini embedding request body suppressed under data masking policy: bytes=%d", len(jsonData))
+	} else {
+		logger.LogDebug(c, "Gemini embedding request body: %s", jsonData)
+	}
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())

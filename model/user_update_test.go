@@ -538,34 +538,42 @@ func TestUserAccessTokenLimitAndOwnership(t *testing.T) {
 	assert.Nil(t, found)
 }
 
-func TestDisablingUserKeepsAccessTokensAndDeletingRemovesThem(t *testing.T) {
+func TestDisablingUserRevokesAccessTokensAndDeletingRemovesThem(t *testing.T) {
 	setupUserUpdateTestState(t)
 	user := createAccessTokenTestUser(t, "token-lifecycle-user")
 	createTestUserAccessToken(t, user.Id, "nap_lifecycle_one", 0)
 	createTestUserAccessToken(t, user.Id, "nap_lifecycle_two", time.Now().Add(time.Hour).Unix())
-	countTokens := func() int64 {
+	countTokens := func(userID int) int64 {
 		var count int64
-		require.NoError(t, DB.Model(&UserAccessToken{}).Where("user_id = ?", user.Id).Count(&count).Error)
+		require.NoError(t, DB.Model(&UserAccessToken{}).Where("user_id = ?", userID).Count(&count).Error)
 		return count
 	}
 
+	// Disabling an enabled user hard-deletes all PATs in the same transaction so
+	// re-enabling can never revive previously issued tokens (v4 §5.3).
 	user.Status = common.UserStatusDisabled
 	require.NoError(t, user.Update(false))
-	assert.EqualValues(t, 2, countTokens())
+	assert.Zero(t, countTokens(user.Id))
 
-	revoked, err := user.Delete()
+	user.Status = common.UserStatusEnabled
+	require.NoError(t, user.Update(false))
+	assert.Zero(t, countTokens(user.Id))
+
+	// Deleting an enabled user also hard-deletes its PATs.
+	softDeleted := createAccessTokenTestUser(t, "token-soft-delete-user")
+	createTestUserAccessToken(t, softDeleted.Id, "nap_soft_delete_one", 0)
+	createTestUserAccessToken(t, softDeleted.Id, "nap_soft_delete_two", time.Now().Add(time.Hour).Unix())
+	revoked, err := softDeleted.Delete()
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, revoked)
-	assert.Zero(t, countTokens())
+	assert.Zero(t, countTokens(softDeleted.Id))
 
 	hardDeleted := createAccessTokenTestUser(t, "token-hard-delete-user")
 	createTestUserAccessToken(t, hardDeleted.Id, "nap_hard_delete", 0)
 	revoked, err = hardDeleted.HardDelete()
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, revoked)
-	var remaining int64
-	require.NoError(t, DB.Model(&UserAccessToken{}).Where("user_id = ?", hardDeleted.Id).Count(&remaining).Error)
-	assert.Zero(t, remaining)
+	assert.Zero(t, countTokens(hardDeleted.Id))
 }
 
 func TestValidateAuthSessionWithTxChecksAccessTokenIdentity(t *testing.T) {

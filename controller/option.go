@@ -210,6 +210,18 @@ func UpdateOption(c *gin.Context) {
 			common.ApiErrorT(c, "Compliance confirmation fields cannot be changed through the general settings API")
 			return
 		}
+		if strings.EqualFold(strings.TrimSpace(option.Key), "DataMaskingHMACSecret") {
+			common.ApiErrorT(c, "Internal HMAC key cannot be modified through settings API")
+			return
+		}
+		if strings.HasPrefix(option.Key, "data_masking_setting.") && c.GetBool("use_access_token") {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "AUTH_SESSION_REQUIRED",
+				"message": "This operation requires dashboard session authentication. API access token is not allowed.",
+			})
+			return
+		}
 	}
 	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
 		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {

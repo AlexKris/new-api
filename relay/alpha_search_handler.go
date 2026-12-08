@@ -61,7 +61,11 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
 		}
 	}
 
-	logger.LogDebug(c, "requestBody: %s", jsonData)
+	if service.ShouldSuppressPlaintextLogs(c) {
+		logger.LogDebug(c, "requestBody suppressed under data masking policy: bytes=%d", len(jsonData))
+	} else {
+		logger.LogDebug(c, "requestBody: %s", jsonData)
+	}
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())

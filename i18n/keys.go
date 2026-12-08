@@ -50,11 +50,14 @@ const (
 	MsgRelayAccessTokenUnsupported       = "relay.access_token_unsupported"
 )
 
-// Emails and the name of the token created at registration, in the
-// recipient's language
+// Errors of the relay call archive endpoint
 const (
-	MsgUserDefaultTokenName = "user.default_token_name"
+	MsgRelayCallArchiveNotFound    = "relay_call_archive.not_found"
+	MsgRelayCallArchiveBodyMissing = "relay_call_archive.body_missing"
+)
 
+// Emails in the recipient's language
+const (
 	MsgEmailVerificationSubject  = "email.verification.subject"
 	MsgEmailVerificationGreeting = "email.verification.greeting"
 	MsgEmailVerificationCode     = "email.verification.code"

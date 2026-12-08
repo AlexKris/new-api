@@ -27,6 +27,9 @@ const (
 const maxLogCount = 1000000
 
 var logCount int
+
+// setupLogLock protects the counter and the claim held from scheduling a
+// rotation until its writer replacement completes.
 var setupLogLock sync.Mutex
 var setupLogWorking bool
 var currentLogPath string
@@ -40,18 +43,25 @@ func GetCurrentLogPath() string {
 }
 
 func SetupLogger() {
+	setupLogLock.Lock()
+	if setupLogWorking {
+		setupLogLock.Unlock()
+		log.Println("setup log is already working")
+		return
+	}
+	setupLogWorking = true
+	setupLogLock.Unlock()
+	setupLogger()
+}
+
+// setupLogger runs only for the caller that already claimed setupLogWorking.
+func setupLogger() {
 	defer func() {
+		setupLogLock.Lock()
 		setupLogWorking = false
+		setupLogLock.Unlock()
 	}()
 	if *common.LogDir != "" {
-		ok := setupLogLock.TryLock()
-		if !ok {
-			log.Println(common.LogText("setup log is already working"))
-			return
-		}
-		defer func() {
-			setupLogLock.Unlock()
-		}()
 		logPath := filepath.Join(*common.LogDir, fmt.Sprintf("oneapi-%s.log", time.Now().Format("20060102150405")))
 		fd, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 		if err != nil {
@@ -111,13 +121,16 @@ func logHelper(ctx context.Context, level string, msg string) {
 	}
 	_, _ = fmt.Fprintf(writer, "[%s] %v | %s | %s \n", level, now.Format("2006/01/02 - 15:04:05"), id, msg)
 	common.LogWriterMu.RUnlock()
-	logCount++ // we don't need accurate count, so no lock here
-	if logCount > maxLogCount && !setupLogWorking {
+	setupLogLock.Lock()
+	logCount++
+	rotate := logCount > maxLogCount && !setupLogWorking
+	if rotate {
 		logCount = 0
 		setupLogWorking = true
-		gopool.Go(func() {
-			SetupLogger()
-		})
+	}
+	setupLogLock.Unlock()
+	if rotate {
+		gopool.Go(setupLogger)
 	}
 }
 

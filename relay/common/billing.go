@@ -25,4 +25,8 @@ type BillingSettler interface {
 	// ReserveBeforeSubmit 与 Reserve 相同，用于发起上游请求前价格已经确定的补扣
 	// （例如任务重试换到更贵的渠道）：钱包余额不足时返回额度不足，不记为欠费。
 	ReserveBeforeSubmit(targetQuota int) error
+
+	// ReserveStreamingQuota 累计一段已发生的消费，将预扣补到累计消费额。
+	// 初始预扣不计为已发生消费；已发生消费不使用初始信任额度旁路。
+	ReserveStreamingQuota(quota int) error
 }

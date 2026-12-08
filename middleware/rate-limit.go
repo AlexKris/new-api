@@ -194,6 +194,13 @@ func CriticalRateLimit() func(c *gin.Context) {
 	return defNext
 }
 
+// AuthRefreshRateLimit isolates background session renewal from login and
+// other sensitive operations. Shared office IPs may renew multiple sessions;
+// renewal still has its own short-window limit and the global API limit.
+func AuthRefreshRateLimit() func(c *gin.Context) {
+	return rateLimitFactory(120, 60, "AR")
+}
+
 func UserCriticalRateLimit(scope string) func(c *gin.Context) {
 	if !common.CriticalRateLimitEnable {
 		return defNext

@@ -104,6 +104,12 @@ func HasOpenAIUsageTokens(usage *Usage) bool {
 		usage.CompletionTokenDetails.AudioTokens != 0 {
 		return true
 	}
+	if usage.OutputTokensDetails != nil && (usage.OutputTokensDetails.ReasoningTokens != 0 ||
+		usage.OutputTokensDetails.TextTokens != 0 ||
+		usage.OutputTokensDetails.ImageTokens != 0 ||
+		usage.OutputTokensDetails.AudioTokens != 0) {
+		return true
+	}
 	if usage.InputTokensDetails == nil {
 		return false
 	}

@@ -33,6 +33,7 @@ type BillingSession struct {
 	preConsumedQuota int    // 实际预扣额度（信任用户可能为 0）
 	tokenConsumed    int    // 令牌额度实际扣减量
 	extraReserved    int    // 发送前补充预扣的额度（订阅退款时需要单独回滚）
+	streamedQuota    int    // 已成功预扣的分段消费累计，不包含初始估算预扣
 	trusted          bool   // 是否命中信任额度旁路
 	fundingSettled   bool   // funding.Settle 已成功，资金来源已提交
 	settled          bool   // Settle 全部完成（资金 + 令牌）
@@ -51,7 +52,8 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		return nil
 	}
 	delta := actualQuota - s.preConsumedQuota
-	if delta == 0 {
+	tokenDelta := actualQuota - s.tokenConsumed
+	if delta == 0 && (s.relayInfo.IsPlayground || tokenDelta == 0) {
 		s.settled = true
 		return nil
 	}
@@ -61,24 +63,23 @@ func (s *BillingSession) Settle(actualQuota int) error {
 			return err
 		}
 		s.fundingSettled = true
+		if s.funding.Source() == BillingSourceSubscription {
+			s.relayInfo.SubscriptionPostDelta += int64(delta)
+		}
 	}
 	// 2) 调整令牌额度
 	var tokenErr error
 	if !s.relayInfo.IsPlayground {
-		if delta > 0 {
-			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
-		} else {
-			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
+		if tokenDelta > 0 {
+			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, tokenDelta)
+		} else if tokenDelta < 0 {
+			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -tokenDelta)
 		}
 		if tokenErr != nil {
 			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
 			common.SysLog(common.LogText("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
-				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
+				s.relayInfo.UserId, s.relayInfo.TokenId, tokenDelta, tokenErr.Error()))
 		}
-	}
-	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
-	if s.funding.Source() == BillingSourceSubscription {
-		s.relayInfo.SubscriptionPostDelta += int64(delta)
 	}
 	s.settled = true
 	return tokenErr
@@ -140,7 +141,7 @@ func (s *BillingSession) needsRefundLocked() bool {
 		// fundingSettled 时资金来源已提交结算，不能再退预扣费
 		return false
 	}
-	if s.tokenConsumed > 0 {
+	if s.preConsumedQuota > 0 || s.tokenConsumed > 0 {
 		return true
 	}
 	// 订阅可能在 tokenConsumed=0 时仍预扣了额度
@@ -152,6 +153,8 @@ func (s *BillingSession) needsRefundLocked() bool {
 
 // GetPreConsumedQuota 返回实际预扣的额度。
 func (s *BillingSession) GetPreConsumedQuota() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.preConsumedQuota
 }
 
@@ -172,31 +175,108 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 		_, imageRequest := s.relayInfo.Request.(*dto.ImageRequest)
 		requireAvailableQuota = requireAvailableQuota || imageRequest || s.relayInfo.ImageRequestCount > 0
 	}
-	if s.settled || s.refunded || s.trusted && !requireAvailableQuota || targetQuota <= s.preConsumedQuota {
+	if s.settled || s.refunded || s.trusted && !requireAvailableQuota {
 		return nil
+	}
+	reservedBefore := s.preConsumedQuota
+	if err := s.reserveLocked(targetQuota, requireAvailableQuota); err != nil {
+		return err
+	}
+	if requireAvailableQuota && s.preConsumedQuota > reservedBefore {
+		s.trusted = false
+	}
+	return nil
+}
+
+func (s *BillingSession) ReserveStreamingQuota(quota int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settled || s.refunded {
+		return errors.New("streaming billing session is already closed")
+	}
+	if quota < 0 {
+		return errors.New("streaming quota cannot be negative")
+	}
+	targetQuota, clamp := common.QuotaFromFloatChecked(float64(s.streamedQuota) + float64(quota))
+	noteQuotaClamp(s.relayInfo, clamp)
+	if clamp != nil {
+		return clamp
+	}
+	// Only newly required funds must be available. An initial estimate may
+	// already cover several frames; subscription billing never checks a wallet.
+	delta := targetQuota - s.preConsumedQuota
+	if delta > 0 && s.funding.Source() == BillingSourceWallet {
+		remaining, err := model.GetUserQuota(s.relayInfo.UserId, false)
+		if err != nil {
+			return err
+		}
+		if remaining < delta {
+			return fmt.Errorf("user quota is not enough, user quota: %s, need quota: %s", logger.FormatQuota(remaining), logger.FormatQuota(delta))
+		}
+	}
+	if err := s.reserveLocked(targetQuota, false); err != nil {
+		return err
+	}
+	s.streamedQuota = targetQuota
+	return nil
+}
+
+// reserveLocked tracks funding and token debits separately. If compensation
+// fails, the funding debit remains recorded so retry/settlement cannot debit it
+// again. The caller holds s.mu and decides whether trust bypass is applicable.
+func (s *BillingSession) reserveLocked(targetQuota int, requireAvailableQuota bool) error {
+	if targetQuota < s.preConsumedQuota {
+		targetQuota = s.preConsumedQuota
 	}
 
 	delta := targetQuota - s.preConsumedQuota
-	if delta <= 0 {
-		return nil
+	if delta > 0 {
+		if err := s.reserveFunding(delta, requireAvailableQuota); err != nil {
+			return err
+		}
+		s.preConsumedQuota += delta
+		s.extraReserved += delta
+		defer s.syncRelayInfo()
 	}
-
-	if err := s.reserveFunding(delta, requireAvailableQuota); err != nil {
-		return err
+	tokenDelta := targetQuota - s.tokenConsumed
+	if tokenDelta > 0 {
+		if err := s.reserveToken(tokenDelta); err != nil {
+			if delta > 0 {
+				if rollbackErr := s.rollbackFundingReserve(delta); rollbackErr != nil {
+					return errors.Join(err, fmt.Errorf("funding reservation compensation failed: %w", rollbackErr))
+				}
+				s.preConsumedQuota -= delta
+				s.extraReserved -= delta
+			}
+			return err
+		}
+		s.tokenConsumed += tokenDelta
 	}
-	if err := s.reserveToken(delta); err != nil {
-		s.rollbackFundingReserve(delta)
-		return err
-	}
-
-	s.preConsumedQuota += delta
-	s.tokenConsumed += delta
-	s.extraReserved += delta
-	if requireAvailableQuota {
-		s.trusted = false
-	}
-	s.syncRelayInfo()
 	return nil
+}
+
+// billingSessionFromPreConsumedQuota adopts the legacy no-session path without
+// selecting another funding source or charging its initial reservation again.
+func billingSessionFromPreConsumedQuota(info *relaycommon.RelayInfo) (*BillingSession, error) {
+	if info.FinalPreConsumedQuota < 0 || info.FinalPreConsumedQuota > common.MaxQuota {
+		return nil, errors.New("invalid existing streaming reservation")
+	}
+	s := &BillingSession{relayInfo: info, preConsumedQuota: info.FinalPreConsumedQuota, tokenConsumed: info.FinalPreConsumedQuota}
+	if info.BillingSource != BillingSourceSubscription {
+		s.funding = &WalletFunding{userId: info.UserId, consumed: info.FinalPreConsumedQuota}
+		return s, nil
+	}
+	if info.SubscriptionId <= 0 || info.SubscriptionPreConsumed < 0 || info.SubscriptionPreConsumed > int64(info.FinalPreConsumedQuota) {
+		return nil, errors.New("invalid existing streaming subscription reservation")
+	}
+	s.extraReserved = info.FinalPreConsumedQuota - int(info.SubscriptionPreConsumed)
+	s.funding = &SubscriptionFunding{
+		requestId: info.RequestId, userId: info.UserId, modelName: info.OriginModelName,
+		subscriptionId: info.SubscriptionId, preConsumed: info.SubscriptionPreConsumed,
+		AmountTotal: info.SubscriptionAmountTotal, AmountUsedAfter: info.SubscriptionAmountUsedAfterPreConsume - int64(s.extraReserved),
+		PlanId: info.SubscriptionPlanId, PlanTitle: info.SubscriptionPlanTitle,
+	}
+	return s, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -300,19 +380,21 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 	}
 }
 
-func (s *BillingSession) rollbackFundingReserve(delta int) {
+func (s *BillingSession) rollbackFundingReserve(delta int) error {
 	switch funding := s.funding.(type) {
 	case *WalletFunding:
 		if err := model.IncreaseUserQuota(funding.userId, delta, false); err != nil {
 			common.SysLog(common.LogText("error rolling back wallet funding reserve: %s", err.Error()))
-		} else {
-			funding.consumed -= delta
+			return err
 		}
+		funding.consumed -= delta
 	case *SubscriptionFunding:
 		if err := model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, -int64(delta)); err != nil {
 			common.SysLog(common.LogText("error rolling back subscription funding reserve: %s", err.Error()))
+			return err
 		}
 	}
+	return nil
 }
 
 func (s *BillingSession) reserveToken(delta int) error {

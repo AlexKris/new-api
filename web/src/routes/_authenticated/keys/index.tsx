@@ -16,11 +16,20 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, redirect } from '@tanstack/react-router'
 import z from 'zod'
 
 import { ApiKeys } from '@/features/keys'
-import { API_KEY_STATUS_OPTIONS } from '@/features/keys/constants'
+import {
+  API_KEY_STATUS_OPTIONS,
+  DEFAULT_API_KEY_STATUS_FILTER,
+} from '@/features/keys/constants'
+import { useAuthStore } from '@/stores/auth-store'
+
+const DEFAULT_API_KEY_STATUS_SEARCH = DEFAULT_API_KEY_STATUS_FILTER as [
+  `${number}`,
+  ...`${number}`[],
+]
 
 const apiKeySearchSchema = z.object({
   page: z.number().optional().catch(1),
@@ -28,12 +37,25 @@ const apiKeySearchSchema = z.object({
   status: z
     .array(z.enum(API_KEY_STATUS_OPTIONS.map((s) => s.value as `${number}`)))
     .optional()
-    .catch([]),
+    .default(DEFAULT_API_KEY_STATUS_SEARCH)
+    .catch(DEFAULT_API_KEY_STATUS_SEARCH),
+  group: z.array(z.string()).optional().catch([]),
   filter: z.string().optional().catch(''),
   token: z.string().optional().catch(''),
 })
 
 export const Route = createFileRoute('/_authenticated/keys/')({
+  beforeLoad: () => {
+    if (
+      useAuthStore.getState().auth.user?.permissions?.managed_group_usage ===
+      true
+    ) {
+      throw redirect({
+        to: '/dashboard/$section',
+        params: { section: 'managed-groups' },
+      })
+    }
+  },
   validateSearch: apiKeySearchSchema,
   component: ApiKeys,
 })

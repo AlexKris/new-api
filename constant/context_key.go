@@ -11,16 +11,24 @@ const (
 	ContextKeyRequestStartTime ContextKey = "request_start_time"
 
 	/* token related keys */
-	ContextKeyTokenUnlimited         ContextKey = "token_unlimited_quota"
-	ContextKeyTokenKey               ContextKey = "token_key"
-	ContextKeyTokenId                ContextKey = "token_id"
-	ContextKeyTokenGroup             ContextKey = "token_group"
-	ContextKeyOriginTasks            ContextKey = "origin_tasks"
-	ContextKeyChannelConstraints     ContextKey = "channel_constraints"
-	ContextKeyTokenModelLimitEnabled ContextKey = "token_model_limit_enabled"
-	ContextKeyTokenModelLimit        ContextKey = "token_model_limit"
-	ContextKeyTokenCrossGroupRetry   ContextKey = "token_cross_group_retry"
-	ContextKeyTokenAutoGroups        ContextKey = "token_auto_groups"
+	ContextKeyTokenUnlimited                ContextKey = "token_unlimited_quota"
+	ContextKeyTokenKey                      ContextKey = "token_key"
+	ContextKeyTokenId                       ContextKey = "token_id"
+	ContextKeyTokenGroup                    ContextKey = "token_group"
+	ContextKeyOriginTasks                   ContextKey = "origin_tasks"
+	ContextKeyChannelConstraints            ContextKey = "channel_constraints"
+	ContextKeyTokenModelLimitEnabled        ContextKey = "token_model_limit_enabled"
+	ContextKeyTokenModelLimit               ContextKey = "token_model_limit"
+	ContextKeyTokenCrossGroupRetry          ContextKey = "token_cross_group_retry"
+	ContextKeyTokenAutoGroups               ContextKey = "token_auto_groups"
+	ContextKeyDisablePayloadRetention       ContextKey = "disable_payload_retention"
+	ContextKeyDataMaskingEnabled            ContextKey = "token_data_masking_enabled"
+	ContextKeyDataMaskingMode               ContextKey = "token_data_masking_mode"
+	ContextKeyDataMaskingDecision           ContextKey = "data_masking_decision"
+	ContextKeyDataMaskingProtectionRequired ContextKey = "data_masking_protection_required"
+	ContextKeyDataMasking                   ContextKey = "data_masking_report"
+	ContextKeyDataMaskingUnmask             ContextKey = "data_masking_unmask_session"
+	ContextKeyTokenManagementScope          ContextKey = "token_management_scope"
 
 	/* channel related keys */
 	ContextKeyChannelId                ContextKey = "channel_id"
@@ -59,7 +67,8 @@ const (
 	ContextKeyUsingGroup  ContextKey = "group"
 	ContextKeyUserName    ContextKey = "username"
 
-	ContextKeyLocalCountTokens ContextKey = "local_count_tokens"
+	ContextKeyLocalCountTokens        ContextKey = "local_count_tokens"
+	ContextKeyUsageAuditLocalCoverage ContextKey = "usage_audit_local_coverage"
 
 	ContextKeySystemPromptOverride ContextKey = "system_prompt_override"
 

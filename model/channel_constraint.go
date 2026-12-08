@@ -5,6 +5,7 @@ import (
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 )
 
 var filterEvalOrder = []dto.ChannelFilterKind{
@@ -12,6 +13,7 @@ var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
 	dto.FilterResponsesWebSocket,
+	dto.FilterDataMaskingPolicy,
 }
 
 // ChannelSatisfiesFilters reports whether ch passes every filter.
@@ -97,7 +99,11 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		if !constant.IsAdvancedCustomChannel(ch.Type) {
 			return true
 		}
-		config := ch.GetOtherSettings().AdvancedCustom
+		other, err := ch.ParseOtherSettings()
+		if err != nil {
+			return false
+		}
+		config := other.AdvancedCustom
 		return config != nil && config.SupportsPathForModel(filter.RequestPath, modelName)
 	case dto.FilterTaskPluginIdentity:
 		if filter.TaskPluginKey == "" {
@@ -106,14 +112,21 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		if ch.Type == constant.ChannelTypeTaskPlugin || ch.Type == constant.ChannelTypeNewAPI {
 			// A New API channel serves every plugin it is extended with; the
 			// pinned plugin or any shared-model candidate may execute there.
-			setting := ch.GetSetting()
+			setting, err := ch.ParseSetting()
+			if err != nil {
+				return false
+			}
 			return setting.BindsTaskPlugin(filter.TaskPluginKey) || slices.ContainsFunc(filter.TaskPluginKeys, setting.BindsTaskPlugin)
 		}
 		return slices.Contains(filter.TaskPluginChannelTypes, ch.Type)
 	case dto.FilterTaskPluginEndpoint:
 		pluginChannel := slices.Contains(filter.TaskPluginChannelTypes, ch.Type)
 		if ch.Type == constant.ChannelTypeTaskPlugin || ch.Type == constant.ChannelTypeNewAPI {
-			pluginChannel = slices.ContainsFunc(filter.TaskPluginKeys, ch.GetSetting().BindsTaskPlugin)
+			setting, err := ch.ParseSetting()
+			if err != nil {
+				return false
+			}
+			pluginChannel = slices.ContainsFunc(filter.TaskPluginKeys, setting.BindsTaskPlugin)
 		}
 		if filter.TaskPluginRelayOnly {
 			return ch.Type != constant.ChannelTypeTaskPlugin && !pluginChannel
@@ -123,7 +136,8 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		// plugins cannot execute this endpoint.
 		return ch.Type != constant.ChannelTypeTaskPlugin || pluginChannel
 	case dto.FilterResponsesWebSocket:
-		if !ch.GetSetting().ResponsesWebSocketEnabled {
+		setting, err := ch.ParseSetting()
+		if err != nil || !setting.ResponsesWebSocketEnabled {
 			return false
 		}
 		switch ch.Type {
@@ -132,8 +146,25 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		case constant.ChannelTypeAdvancedCustom:
 			// The session forwards native Responses events without protocol
 			// conversion, so only a converter-free /v1/responses route qualifies.
-			route, ok := ch.GetOtherSettings().AdvancedCustom.MatchPathForModel("/v1/responses", modelName)
+			other, otherErr := ch.ParseOtherSettings()
+			if otherErr != nil || other.AdvancedCustom == nil {
+				return false
+			}
+			route, ok := other.AdvancedCustom.MatchPathForModel("/v1/responses", modelName)
 			return ok && route.IsNative()
+		default:
+			return false
+		}
+	case dto.FilterDataMaskingPolicy:
+		policy, err := ch.EffectiveDataMaskingPolicy()
+		if err != nil {
+			return false
+		}
+		switch filter.DataMaskingConstraint {
+		case dto.DataMaskingConstraintProtected:
+			return policy == relaydto.ChannelDataMaskingPolicyRequired || policy == relaydto.ChannelDataMaskingPolicyUnset
+		case dto.DataMaskingConstraintTrustedPlaintext:
+			return policy == relaydto.ChannelDataMaskingPolicyTrustedPlaintext
 		default:
 			return false
 		}

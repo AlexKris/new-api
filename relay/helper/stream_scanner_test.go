@@ -563,6 +563,18 @@ func TestStreamScannerHandler_StreamStatus_Timeout(t *testing.T) {
 	assert.False(t, info.StreamStatus.IsNormalEnd())
 }
 
+func TestStreamScannerHandlerFallsBackWhenStreamingTimeoutIsNonPositive(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 0
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	c, resp, info := setupStreamTest(t, strings.NewReader("data: [DONE]\n\n"))
+	require.NotPanics(t, func() {
+		StreamScannerHandler(c, resp, info, func(string, *StreamResult) {})
+	})
+	require.NotNil(t, info.StreamStatus)
+}
+
 func TestStreamScannerHandler_StreamStatus_SoftErrors(t *testing.T) {
 	t.Parallel()
 

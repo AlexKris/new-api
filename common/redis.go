@@ -159,6 +159,11 @@ func RedisHSetObj(key string, obj any, expiration time.Duration) error {
 }
 
 func RedisHGetObj(key string, obj any) error {
+	_, err := RedisHGetObjFields(key, obj)
+	return err
+}
+
+func RedisHGetObjFields(key string, obj any) (map[string]string, error) {
 	if DebugEnabled {
 		SysLog(LogText("Redis HGETALL: key=%s", key))
 	}
@@ -166,22 +171,22 @@ func RedisHGetObj(key string, obj any) error {
 
 	result, err := RDB.HGetAll(ctx, key).Result()
 	if err != nil {
-		return fmt.Errorf("failed to load hash from Redis: %w", err)
+		return nil, fmt.Errorf("failed to load hash from Redis: %w", err)
 	}
 
 	if len(result) == 0 {
-		return fmt.Errorf("key %s not found in Redis", key)
+		return nil, fmt.Errorf("key %s not found in Redis", key)
 	}
 
 	// Handle both pointer and non-pointer values
 	val := reflect.ValueOf(obj)
 	if val.Kind() != reflect.Pointer {
-		return fmt.Errorf("obj must be a pointer to a struct, got %T", obj)
+		return nil, fmt.Errorf("obj must be a pointer to a struct, got %T", obj)
 	}
 
 	v := val.Elem()
 	if v.Kind() != reflect.Struct {
-		return fmt.Errorf("obj must be a pointer to a struct, got pointer to %T", v.Interface())
+		return nil, fmt.Errorf("obj must be a pointer to a struct, got pointer to %T", v.Interface())
 	}
 
 	t := v.Type()
@@ -209,13 +214,13 @@ func RedisHGetObj(key string, obj any) error {
 			case reflect.Int, reflect.Int64:
 				intValue, err := strconv.ParseInt(value, 10, 64)
 				if err != nil {
-					return fmt.Errorf("failed to parse int field %s: %w", fieldName, err)
+					return nil, fmt.Errorf("failed to parse int field %s: %w", fieldName, err)
 				}
 				fieldValue.SetInt(intValue)
 			case reflect.Bool:
 				boolValue, err := strconv.ParseBool(value)
 				if err != nil {
-					return fmt.Errorf("failed to parse bool field %s: %w", fieldName, err)
+					return nil, fmt.Errorf("failed to parse bool field %s: %w", fieldName, err)
 				}
 				fieldValue.SetBool(boolValue)
 			case reflect.Struct:
@@ -224,18 +229,18 @@ func RedisHGetObj(key string, obj any) error {
 					if value != "" {
 						timeValue, err := time.Parse(time.RFC3339, value)
 						if err != nil {
-							return fmt.Errorf("failed to parse DeletedAt field %s: %w", fieldName, err)
+							return nil, fmt.Errorf("failed to parse DeletedAt field %s: %w", fieldName, err)
 						}
 						fieldValue.Set(reflect.ValueOf(gorm.DeletedAt{Time: timeValue, Valid: true}))
 					}
 				}
 			default:
-				return fmt.Errorf("unsupported field type: %s for field %s", fieldValue.Kind(), fieldName)
+				return nil, fmt.Errorf("unsupported field type: %s for field %s", fieldValue.Kind(), fieldName)
 			}
 		}
 	}
 
-	return nil
+	return result, nil
 }
 
 // RedisIncr Add this function to handle atomic increments

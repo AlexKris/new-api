@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -46,6 +47,44 @@ func performRateLimitRequest(router http.Handler, path string, remoteAddr string
 	request.RemoteAddr = remoteAddr
 	router.ServeHTTP(recorder, request)
 	return recorder
+}
+
+func TestAuthRefreshDoesNotConsumeLoginLimit(t *testing.T) {
+	for _, useRedis := range []bool{false, true} {
+		t.Run(fmt.Sprintf("redis=%v", useRedis), func(t *testing.T) {
+			previousEnabled := common.RedisEnabled
+			previousCritical := common.CriticalRateLimitEnable
+			previousNum, previousDuration := common.CriticalRateLimitNum, common.CriticalRateLimitDuration
+			t.Cleanup(func() {
+				common.RedisEnabled = previousEnabled
+				common.CriticalRateLimitEnable = previousCritical
+				common.CriticalRateLimitNum, common.CriticalRateLimitDuration = previousNum, previousDuration
+			})
+			common.RedisEnabled = false
+			if useRedis {
+				useRateLimitMiniRedis(t)
+			}
+			common.CriticalRateLimitEnable = true
+			common.CriticalRateLimitNum, common.CriticalRateLimitDuration = 2, 1200
+			router := gin.New()
+			require.NoError(t, router.SetTrustedProxies(nil))
+			ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+			router.GET("/refresh", AuthRefreshRateLimit(), ok)
+			router.GET("/login", CriticalRateLimit(), ok)
+			ip := "192.0.2.91:1234"
+			// Even exhausting refresh protection must leave login protection independent.
+			for i := 0; i < 120; i++ {
+				require.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/refresh", ip).Code)
+			}
+			limited := performRateLimitRequest(router, "/refresh", ip)
+			assert.Equal(t, http.StatusTooManyRequests, limited.Code)
+			assert.NotEmpty(t, limited.Header().Get("Retry-After"))
+			assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/login", ip).Code)
+			assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/login", ip).Code)
+			assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/login", ip).Code)
+			assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/refresh", "192.0.2.92:1234").Code)
+		})
+	}
 }
 
 func TestRedisIPRateLimiterThresholdTTLAndNamespace(t *testing.T) {

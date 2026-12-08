@@ -31,6 +31,9 @@ import {
 } from '@/features/chat/lib/chat-links'
 
 export const Route = createFileRoute('/_authenticated/chat/$chatId')({
+  beforeLoad: () => {
+    throw redirect({ to: '/dashboard' })
+  },
   loader: async ({ params }) => {
     if (!Number.isInteger(Number(params.chatId))) {
       throw redirect({ to: '/dashboard' })
@@ -158,6 +161,7 @@ function ChatRouteComponent() {
       src={iframeSrc}
       key={iframeSrc}
       className='h-full w-full border-0'
+      sandbox='allow-scripts allow-forms allow-popups'
       allow='camera; microphone'
       title={`Chat preset: ${preset.name}`}
     />

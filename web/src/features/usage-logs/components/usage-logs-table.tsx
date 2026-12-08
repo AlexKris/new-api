@@ -48,6 +48,7 @@ import { parseLogOther } from '../lib/format'
 import { fetchLogsByCategory } from '../lib/utils'
 import type { LogCategory } from '../types'
 import { CommonLogsFilterBar } from './common-logs-filter-bar'
+import { ManagedGroupLogsTable } from './managed-group-logs-table'
 import { TaskLogsFilterBar } from './task-logs-filter-bar'
 import { UsageLogsMobileList } from './usage-logs-mobile-card'
 import { useLogsViewScope, type LogsViewAccess } from './usage-logs-provider'
@@ -84,7 +85,13 @@ interface UsageLogsTableProps {
   logCategory: LogCategory
 }
 
-export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
+export function UsageLogsTable(props: UsageLogsTableProps) {
+  const { isManagedView } = useLogsViewScope()
+  if (isManagedView) return <ManagedGroupLogsTable />
+  return <StandardUsageLogsTable logCategory={props.logCategory} />
+}
+
+function StandardUsageLogsTable({ logCategory }: UsageLogsTableProps) {
   const { t } = useTranslation()
   const getColumnClassName = useCallback(
     () => (logCategory === 'common' ? 'py-2' : 'py-3.5'),
@@ -160,6 +167,9 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     ],
   })
 
+  const isCommon = logCategory === 'common'
+  const queryColumnFilters = isCommon ? [] : columnFilters
+
   const { data, isLoading, isFetching } = useQuery({
     queryKey: [
       'logs',
@@ -167,7 +177,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       viewAccess,
       pagination.pageIndex + 1,
       pagination.pageSize,
-      columnFilters,
+      isCommon ? null : columnFilters,
       searchParams,
       t,
     ],
@@ -178,7 +188,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
         page: pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,
-        columnFilters,
+        columnFilters: queryColumnFilters,
       })
 
       if (!result?.success) {
@@ -224,8 +234,6 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     totalCount: data?.total || 0,
     ensurePageInRange,
   })
-
-  const isCommon = logCategory === 'common'
 
   return (
     <DataTablePage

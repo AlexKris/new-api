@@ -148,6 +148,7 @@ export function CommonLogMobileCard<TData>(props: {
           <div className='min-w-0 flex-[1_1_10rem]'>
             <ModelBadge
               modelName={model.name}
+              requestModel={model.requestModel}
               actualModel={model.actualModel}
               responseModel={model.responseModel}
               wrapText
@@ -358,6 +359,17 @@ export function CommonLogMobileCard<TData>(props: {
               !model.responseModel &&
               model.actualModel && (
                 <div className='space-y-2'>
+                  {model.requestModel && model.requestModel !== model.name && (
+                    <div className='space-y-1'>
+                      <p className='text-muted-foreground'>
+                        {t('Request Model')}
+                      </p>
+                      <p className='text-base [overflow-wrap:anywhere]'>
+                        {model.requestModel}
+                      </p>
+                      <CopyButton value={model.requestModel} />
+                    </div>
+                  )}
                   <p className='text-muted-foreground'>{t('Actual Model')}</p>
                   <p className='text-base [overflow-wrap:anywhere]'>
                     {model.actualModel}

@@ -19,12 +19,14 @@ For commercial licensing, please contact support@quantumnous.com
 'use client'
 
 import { ChevronDownIcon } from 'lucide-react'
+import { nanoid } from 'nanoid'
 import {
   type ComponentProps,
   createContext,
   type ReactNode,
   useContext,
   useEffect,
+  useMemo,
   useState,
 } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -212,7 +214,7 @@ export const WebPreviewBody = ({
     <div className='flex-1'>
       <iframe
         className={cn('size-full', className)}
-        sandbox='allow-scripts allow-same-origin allow-forms allow-popups allow-presentation'
+        sandbox='allow-scripts allow-forms allow-popups allow-presentation'
         src={(src ?? url) || undefined}
         title={t('Preview')}
         {...props}
@@ -224,6 +226,7 @@ export const WebPreviewBody = ({
 
 export type WebPreviewConsoleProps = ComponentProps<'div'> & {
   logs?: Array<{
+    id?: string
     level: 'log' | 'warn' | 'error'
     message: string
     timestamp: Date
@@ -238,6 +241,20 @@ export const WebPreviewConsole = ({
 }: WebPreviewConsoleProps) => {
   const { t } = useTranslation()
   const { consoleOpen, setConsoleOpen } = useWebPreview()
+  const [logIds] = useState(() => new WeakMap<object, string>())
+  const entries = useMemo(() => {
+    const occurrences = new Map<string, number>()
+    return logs.map((log) => {
+      let id = log.id ?? logIds.get(log)
+      if (id === undefined) {
+        id = nanoid()
+        logIds.set(log, id)
+      }
+      const occurrence = occurrences.get(id) ?? 0
+      occurrences.set(id, occurrence + 1)
+      return { id: JSON.stringify([id, occurrence]), log }
+    })
+  }, [logs, logIds])
 
   return (
     <Collapsible
@@ -272,7 +289,7 @@ export const WebPreviewConsole = ({
           {logs.length === 0 ? (
             <p className='text-muted-foreground'>{t('No console output')}</p>
           ) : (
-            logs.map((log, index) => (
+            entries.map(({ id, log }) => (
               <div
                 className={cn(
                   'text-xs',
@@ -280,7 +297,7 @@ export const WebPreviewConsole = ({
                   log.level === 'warn' && 'text-warning',
                   log.level === 'log' && 'text-foreground'
                 )}
-                key={`${log.timestamp.getTime()}-${index}`}
+                key={id}
               >
                 <span className='text-muted-foreground'>
                   {dayjs(log.timestamp).format('HH:mm:ss')}

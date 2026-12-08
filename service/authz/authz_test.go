@@ -46,10 +46,12 @@ func TestInitSeedsBuiltInRolesAndPoliciesOnce(t *testing.T) {
 	assert.Equal(t, BuiltInRoleAdmin, roles[1].Key)
 
 	assert.True(t, Can(1, common.RoleRootUser, ChannelSensitiveWrite))
+	assert.True(t, Can(1, common.RoleRootUser, ChannelUpstreamInvoke))
 	assert.True(t, Can(2, common.RoleAdminUser, ChannelRead))
 	assert.True(t, Can(2, common.RoleAdminUser, ChannelOperate))
 	assert.True(t, Can(2, common.RoleAdminUser, ChannelWrite))
 	assert.False(t, Can(2, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(2, common.RoleAdminUser, ChannelUpstreamInvoke))
 	assert.False(t, Can(3, common.RoleCommonUser, ChannelRead))
 }
 
@@ -137,6 +139,7 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 			ActionWrite:          false,
 			ActionSensitiveWrite: true,
 			ActionSecretView:     false,
+			ActionUpstreamInvoke: true,
 			"unknown":            true,
 		},
 		"unknown": {
@@ -145,6 +148,7 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 	}))
 
 	assert.True(t, Can(42, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(42, common.RoleAdminUser, ChannelUpstreamInvoke))
 	assert.False(t, Can(42, common.RoleAdminUser, ChannelWrite))
 	assert.Equal(t, PermissionsMap{
 		ResourceChannel: {
@@ -153,6 +157,7 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 			ActionWrite:          false,
 			ActionSensitiveWrite: true,
 			ActionSecretView:     false,
+			ActionUpstreamInvoke: false,
 		},
 		ResourceTaskPlugin: {
 			ActionBind: false,
@@ -176,7 +181,9 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 		ActionWrite:          true,
 		ActionSensitiveWrite: false,
 		ActionSecretView:     false,
+		ActionUpstreamInvoke: true,
 	}}))
+	assert.False(t, Can(42, common.RoleAdminUser, ChannelUpstreamInvoke))
 	assert.False(t, Can(42, common.RoleAdminUser, ChannelSensitiveWrite))
 	assert.Equal(t, PermissionsMap{
 		ResourceChannel: {
@@ -185,6 +192,7 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 			ActionWrite:          true,
 			ActionSensitiveWrite: false,
 			ActionSecretView:     false,
+			ActionUpstreamInvoke: false,
 		},
 		ResourceTaskPlugin: {
 			ActionBind: false,
@@ -192,6 +200,25 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 		ResourceAudit: {ActionRead: false},
 	}, ExplicitUserPermissions(42))
 	assert.Empty(t, ExplicitUserOverrides(42))
+}
+
+func TestRootOnlyPermissionIgnoresStoredUserOverride(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+
+	e := currentEnforcer()
+	require.NotNil(t, e)
+	added, err := e.AddPolicy(
+		UserSubject(77),
+		ResourceChannel,
+		ActionUpstreamInvoke,
+		EffectAllow,
+	)
+	require.NoError(t, err)
+	require.True(t, added)
+
+	assert.False(t, Can(77, common.RoleAdminUser, ChannelUpstreamInvoke))
+	assert.Empty(t, ExplicitUserOverrides(77))
 }
 
 func TestClearUserAuthorizationRemovesOverrides(t *testing.T) {
@@ -226,6 +253,7 @@ func TestSetUserPermissionsInTxDoesNotMutateEnforcerBeforeReload(t *testing.T) {
 			ActionWrite:          true,
 			ActionSensitiveWrite: true,
 			ActionSecretView:     false,
+			ActionUpstreamInvoke: true,
 		}})
 	}))
 
@@ -283,7 +311,23 @@ func TestCapabilitiesUseCatalogShape(t *testing.T) {
 	assert.True(t, capabilities[ResourceChannel][ActionWrite])
 	assert.False(t, capabilities[ResourceChannel][ActionSensitiveWrite])
 	assert.False(t, capabilities[ResourceChannel][ActionSecretView])
+	assert.False(t, capabilities[ResourceChannel][ActionUpstreamInvoke])
 	assert.False(t, capabilities[ResourceTaskPlugin][ActionBind])
+}
+
+func TestChannelUpstreamInvokeCatalogActionIsRootOnly(t *testing.T) {
+	for _, resource := range Catalog() {
+		if resource.Resource != ResourceChannel {
+			continue
+		}
+		for _, action := range resource.Actions {
+			if action.Action == ActionUpstreamInvoke {
+				assert.True(t, action.RootOnly)
+				return
+			}
+		}
+	}
+	t.Fatal("channel upstream invoke action not found")
 }
 
 func TestTaskPluginBindIsRootOnlyUntilGranted(t *testing.T) {

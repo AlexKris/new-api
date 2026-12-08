@@ -44,6 +44,15 @@ func UpdateUserUsableGroupsByJSONString(jsonStr string) error {
 	return json.Unmarshal([]byte(jsonStr), &userUsableGroups)
 }
 
+func ReplaceUserUsableGroups(next map[string]string) {
+	userUsableGroupsMutex.Lock()
+	defer userUsableGroupsMutex.Unlock()
+
+	copied := make(map[string]string, len(next))
+	maps.Copy(copied, next)
+	userUsableGroups = copied
+}
+
 func GetUsableGroupDescription(groupName string) string {
 	userUsableGroupsMutex.RLock()
 	defer userUsableGroupsMutex.RUnlock()

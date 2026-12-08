@@ -24,19 +24,31 @@ import {
   isUsageLogsSectionId,
   USAGE_LOGS_DEFAULT_SECTION,
 } from '@/features/usage-logs/section-registry'
+import { useAuthStore } from '@/stores/auth-store'
 
 const logTypeValues = ['0', '1', '2', '3', '4', '5', '6', '7'] as const
+const dataMaskingValues = [
+  '',
+  'hit',
+  'replaced',
+  'incomplete',
+  'clean',
+] as const
 const logTypeSearchSchema = z
-  .preprocess((value) => {
-    if (value == null || value === '') return undefined
-    return Array.isArray(value) ? value : [value]
-  }, z.array(z.enum(logTypeValues)).optional())
+  .preprocess(
+    (value) => {
+      if (value == null || value === '') return undefined
+      return Array.isArray(value) ? value : [value]
+    },
+    z.array(z.enum(logTypeValues)).optional()
+  )
   .catch([])
 
-const usageLogsSearchSchema = z.object({
+export const usageLogsSearchSchema = z.object({
   page: z.number().optional().catch(1),
   pageSize: z.number().optional().catch(undefined),
   type: logTypeSearchSchema.optional(),
+  dataMasking: z.enum(dataMaskingValues).optional().catch(''),
   filter: z.string().optional().catch(''),
   model: z.string().optional().catch(''),
   token: z.string().optional().catch(''),
@@ -51,21 +63,38 @@ const usageLogsSearchSchema = z.object({
 
 export const Route = createFileRoute('/_authenticated/usage-logs/$section')({
   beforeLoad: ({ params, search }) => {
+    if (
+      useAuthStore.getState().auth.user?.permissions?.managed_group_usage ===
+      true
+    ) {
+      if (params.section !== 'common') {
+        throw redirect({
+          to: '/usage-logs/$section',
+          params: { section: 'common' },
+        })
+      }
+      return
+    }
     if (!isUsageLogsSectionId(params.section)) {
       throw redirect({
         to: '/usage-logs/$section',
         params: { section: USAGE_LOGS_DEFAULT_SECTION },
       })
     }
-    // type 仅 common 使用，非 common 时清掉 URL 里的 type
+    // type 与 dataMasking 仅 common 使用，非 common 时清掉 URL 里的对应参数
     const hasTypeSearch = Array.isArray(search?.type)
       ? search.type.length > 0
       : search?.type != null && search.type !== ''
-    if (params.section !== 'common' && hasTypeSearch) {
+    const hasDataMaskingSearch =
+      search?.dataMasking != null && search.dataMasking !== ''
+    if (
+      params.section !== 'common' &&
+      (hasTypeSearch || hasDataMaskingSearch)
+    ) {
       throw redirect({
         to: '/usage-logs/$section',
         params: { section: params.section },
-        search: { ...search, type: undefined },
+        search: { ...search, type: undefined, dataMasking: undefined },
         replace: true,
       })
     }

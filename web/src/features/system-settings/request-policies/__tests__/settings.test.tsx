@@ -31,6 +31,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -44,6 +45,7 @@ import { Route as SecurityRoute } from '@/routes/_authenticated/system-settings/
 
 import { RequestPolicies } from '..'
 import {
+  DEFAULT_DATA_MASKING_REPLACE_CATEGORIES,
   defaultRequestPolicySettings,
   type RequestPolicySettings,
 } from '../defaults'
@@ -191,6 +193,7 @@ describe('request policy settings', () => {
     ['retry', 'Save Changes'],
     ['health', 'Save Changes'],
     ['filtering', 'Save sensitive words'],
+    ['data-masking', 'Save Changes'],
     ['affinity', 'Save Changes'],
   ])(
     'opening %s and saving unchanged values does not write options',
@@ -249,6 +252,151 @@ describe('request policy settings', () => {
       expect(api.patch).toHaveBeenCalledExactlyOnceWith(
         '/api/option/request_policy',
         { options: { CheckSensitiveEnabled: 'false' } }
+      )
+    )
+  })
+
+  it('turning detection on and unchecking a category writes only the changed data masking keys', async () => {
+    await renderPolicies('/system-settings/request-policies/data-masking')
+    await userEvent.click(
+      await screen.findByRole('switch', { name: 'Detect sensitive data' })
+    )
+    const detectGroup = screen.getByRole('group', {
+      name: 'Detection categories',
+    })
+    expect(
+      within(detectGroup).getByRole('checkbox', {
+        name: 'Private IP addresses',
+      })
+    ).not.toBeChecked()
+    expect(
+      within(detectGroup).getByRole('checkbox', {
+        name: 'Passwords',
+      })
+    ).not.toBeChecked()
+    expect(
+      within(detectGroup).getByRole('checkbox', {
+        name: 'Secret keywords',
+      })
+    ).not.toBeChecked()
+    const email = within(detectGroup).getByRole('checkbox', {
+      name: 'Email addresses',
+    })
+    expect(email).toBeChecked()
+    await userEvent.click(email)
+    expect(email).not.toBeChecked()
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledExactlyOnceWith(
+        '/api/option/request_policy',
+        {
+          options: {
+            'data_masking_setting.mode': 'detect',
+            'data_masking_setting.categories': JSON.stringify(
+              DEFAULT_DATA_MASKING_REPLACE_CATEGORIES.filter(
+                (category) => category !== 'email'
+              )
+            ),
+          },
+        }
+      )
+    )
+  })
+
+  it('dictionary words and custom replacement mappings are normalized, and self-containing mappings are rejected', async () => {
+    await renderPolicies('/system-settings/request-policies/data-masking')
+    const dictionaryInput = await screen.findByRole('textbox', {
+      name: 'Dictionary words',
+    })
+    expect(
+      screen.getByText('scheme://user:[SECRET_a1b2c3d4]@host')
+    ).toBeVisible()
+    fireEvent.change(dictionaryInput, {
+      target: { value: '星辰 => 星辰集团' },
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    expect(
+      await screen.findByText(
+        'Dictionary replacement text must not contain the source term.'
+      )
+    ).toBeVisible()
+    expect(api.patch).not.toHaveBeenCalled()
+
+    fireEvent.change(dictionaryInput, {
+      target: { value: '星河 => 某项目\n某项目 => 代号X' },
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    expect(
+      await screen.findByText(
+        'Dictionary replacement text must not trigger another dictionary term.'
+      )
+    ).toBeVisible()
+    expect(api.patch).not.toHaveBeenCalled()
+
+    fireEvent.change(dictionaryInput, {
+      target: {
+        value:
+          '# org terms\n projectx \n\nPROJECTX\n星辰科技 => 甲方机构A\ncontoso.example.cn -> internal.example.com\n',
+      },
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledExactlyOnceWith(
+        '/api/option/request_policy',
+        {
+          options: {
+            'data_masking_setting.dictionary':
+              '["projectx","星辰科技 => 甲方机构A","contoso.example.cn => internal.example.com"]',
+          },
+        }
+      )
+    )
+  })
+
+  it('enabling replacement mode exposes replacement categories and writes replace options', async () => {
+    await renderPolicies('/system-settings/request-policies/data-masking')
+    const detectSwitch = await screen.findByRole('switch', {
+      name: 'Detect sensitive data',
+    })
+    const allTokensSwitch = screen.getByRole('switch', {
+      name: 'Apply to all API keys',
+    })
+    const replaceSwitch = screen.getByRole('switch', {
+      name: 'Replace sensitive data',
+    })
+    expect(allTokensSwitch).toHaveAttribute('aria-disabled', 'true')
+    expect(replaceSwitch).toHaveAttribute('aria-disabled', 'true')
+
+    await userEvent.click(detectSwitch)
+    expect(allTokensSwitch).not.toHaveAttribute('aria-disabled', 'true')
+    expect(replaceSwitch).not.toHaveAttribute('aria-disabled', 'true')
+    await userEvent.click(allTokensSwitch)
+    await userEvent.click(replaceSwitch)
+
+    const replaceGroup = screen.getByRole('group', {
+      name: 'Replacement categories',
+    })
+    const dictCheckbox = within(replaceGroup).getByRole('checkbox', {
+      name: 'Dictionary words',
+    })
+    expect(dictCheckbox).toBeChecked()
+    await userEvent.click(dictCheckbox)
+
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledExactlyOnceWith(
+        '/api/option/request_policy',
+        {
+          options: {
+            'data_masking_setting.mode': 'replace',
+            'data_masking_setting.all_tokens': 'true',
+            'data_masking_setting.replace_categories': JSON.stringify(
+              DEFAULT_DATA_MASKING_REPLACE_CATEGORIES.filter(
+                (category) => category !== 'dictionary'
+              )
+            ),
+          },
+        }
       )
     )
   })

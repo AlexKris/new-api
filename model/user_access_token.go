@@ -27,6 +27,7 @@ var (
 	ErrAccessTokenNotFound      = errors.New("access token not found")
 	ErrAccessTokenLimit         = errors.New("access token limit reached")
 	ErrAccessTokenExpired       = errors.New("access token has expired")
+	ErrAccessTokenAuthStale     = errors.New("user authorization state changed during access token mutation")
 	ErrLegacyAccessTokenRetired = errors.New("legacy access token has been retired")
 	errLegacyRetireAtReadOnly   = errors.New("LegacyAccessTokenRetireAt is managed by the server")
 )
@@ -118,13 +119,45 @@ func ListUserAccessTokens(userID int) ([]UserAccessToken, error) {
 // CreateUserAccessToken inserts a token while holding the owner's users row, so
 // concurrent creates cannot exceed limit. Expired rows awaiting cleanup count.
 func CreateUserAccessToken(userID int, token *UserAccessToken, limit int) error {
+	return CreateUserAccessTokenChecked(userID, 0, token, limit, nil)
+}
+
+// CreateUserAccessTokenChecked serializes PAT issuance against concurrent role,
+// scope, service-group, or admin-permission mutations by locking the owner's
+// users row, verifying status and expectedAuthVersion, and re-running validateInTx
+// inside the lock before inserting the token.
+func CreateUserAccessTokenChecked(
+	userID int,
+	expectedAuthVersion int64,
+	token *UserAccessToken,
+	limit int,
+	validateInTx func(tx *gorm.DB, user *User) ([]string, error),
+) error {
 	if userID <= 0 || token == nil || token.TokenHash == "" {
 		return ErrAccessTokenNotFound
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var user User
-		if err := lockForUpdate(tx).Select("id").First(&user, userID).Error; err != nil {
+		if err := lockForUpdate(tx).Select("id", "role", "status", "auth_version").First(&user, userID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAccessTokenAuthStale
+			}
 			return err
+		}
+		if user.Status != common.UserStatusEnabled {
+			return ErrAccessTokenAuthStale
+		}
+		if expectedAuthVersion > 0 && user.AuthVersion != expectedAuthVersion {
+			return ErrAccessTokenAuthStale
+		}
+		if validateInTx != nil {
+			scopes, err := validateInTx(tx, &user)
+			if err != nil {
+				return err
+			}
+			if err := token.SetScopes(scopes); err != nil {
+				return err
+			}
 		}
 		var count int64
 		if err := tx.Model(&UserAccessToken{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
@@ -145,23 +178,69 @@ func CreateUserAccessToken(userID int, token *UserAccessToken, limit int) error 
 // UpdateUserAccessToken renames one token owned by userID and, when scopes is
 // not nil, replaces its grant.
 func UpdateUserAccessToken(userID, id int, name string, scopes []string) (*UserAccessToken, error) {
-	updates := map[string]any{"name": name}
+	var validate func(tx *gorm.DB, user *User) ([]string, error)
 	if scopes != nil {
-		var grant UserAccessToken
-		if err := grant.SetScopes(scopes); err != nil {
-			return nil, err
+		validate = func(_ *gorm.DB, _ *User) ([]string, error) {
+			return scopes, nil
 		}
-		updates["scopes"] = grant.Scopes
 	}
-	result := DB.Model(&UserAccessToken{}).Where("id = ? AND user_id = ?", id, userID).Updates(updates)
-	if result.Error != nil {
-		return nil, result.Error
-	}
-	token, err := GetUserAccessToken(userID, id)
+	return UpdateUserAccessTokenChecked(userID, 0, id, name, validate)
+}
+
+// UpdateUserAccessTokenChecked locks the owner's users row (matching the lock
+// order of all permission/group revocation transactions), verifies status and
+// expectedAuthVersion, locks the PAT row, re-validates scopes inside the lock,
+// and writes the updated token atomically.
+func UpdateUserAccessTokenChecked(
+	userID int,
+	expectedAuthVersion int64,
+	id int,
+	name string,
+	validateInTx func(tx *gorm.DB, user *User) ([]string, error),
+) (*UserAccessToken, error) {
+	var updated UserAccessToken
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var user User
+		if err := lockForUpdate(tx).Select("id", "role", "status", "auth_version").First(&user, userID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAccessTokenAuthStale
+			}
+			return err
+		}
+		if user.Status != common.UserStatusEnabled {
+			return ErrAccessTokenAuthStale
+		}
+		if expectedAuthVersion > 0 && user.AuthVersion != expectedAuthVersion {
+			return ErrAccessTokenAuthStale
+		}
+		var token UserAccessToken
+		if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", id, userID).First(&token).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAccessTokenNotFound
+			}
+			return err
+		}
+		updates := map[string]any{"name": name}
+		if validateInTx != nil {
+			scopes, err := validateInTx(tx, &user)
+			if err != nil {
+				return err
+			}
+			var grant UserAccessToken
+			if err := grant.SetScopes(scopes); err != nil {
+				return err
+			}
+			updates["scopes"] = grant.Scopes
+		}
+		if err := tx.Model(&UserAccessToken{}).Where("id = ? AND user_id = ?", id, userID).Updates(updates).Error; err != nil {
+			return err
+		}
+		return tx.Where("id = ? AND user_id = ?", id, userID).First(&updated).Error
+	})
 	if err != nil {
 		return nil, err
 	}
-	return token, nil
+	return &updated, nil
 }
 
 // DeleteUserAccessToken hard-deletes one token owned by userID and returns the
@@ -186,6 +265,113 @@ func DeleteUserAccessToken(userID, id int) (*UserAccessToken, error) {
 func DeleteUserAccessTokensWithTx(tx *gorm.DB, userID int) (int64, error) {
 	result := tx.Where("user_id = ?", userID).Delete(&UserAccessToken{})
 	return result.RowsAffected, result.Error
+}
+
+// RevokeUserCredentialsInTx clears legacy access_token, hard-deletes all scoped
+// PATs, and increments auth_version inside the caller's transaction. The caller
+// MUST already hold lockForUpdate(tx) on the target users row.
+func RevokeUserCredentialsInTx(tx *gorm.DB, userID int) (int64, int64, error) {
+	if err := tx.Model(&User{}).Where("id = ?", userID).Update("access_token", nil).Error; err != nil {
+		return 0, 0, err
+	}
+	revokedPATs, err := DeleteUserAccessTokensWithTx(tx, userID)
+	if err != nil {
+		return 0, 0, err
+	}
+	authVersion, err := IncrementUserAuthVersionWithTx(tx, userID)
+	if err != nil {
+		return 0, 0, err
+	}
+	return authVersion, revokedPATs, nil
+}
+
+// CleanupGroupManagerDisallowedTokens idempotently purges any legacy
+// users.access_token and any mixed-scope or non-"managed_group:read" PATs owned
+// by group managers on startup/upgrade. Returns (legacyCleared, patDeleted, err).
+func CleanupGroupManagerDisallowedTokens() (int64, int64, error) {
+	if DB == nil || !DB.Migrator().HasTable(&GroupManagerScope{}) || !DB.Migrator().HasTable(&UserAccessToken{}) {
+		return 0, 0, nil
+	}
+	var userIDs []int
+	if err := DB.Model(&GroupManagerScope{}).Distinct("user_id").Order("user_id ASC").Pluck("user_id", &userIDs).Error; err != nil {
+		return 0, 0, err
+	}
+	var totalLegacy, totalPATs int64
+	var affectedUsers []int
+	for _, uid := range userIDs {
+		var legacyCleared, patDeleted int64
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			var user User
+			if err := lockForUpdate(tx).Select("id", "role", "access_token", "auth_version").First(&user, uid).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil
+				}
+				return err
+			}
+			if user.AccessToken != nil && strings.TrimSpace(*user.AccessToken) != "" {
+				if err := tx.Model(&User{}).Where("id = ?", uid).Update("access_token", nil).Error; err != nil {
+					return err
+				}
+				legacyCleared = 1
+			}
+			var tokens []UserAccessToken
+			if err := tx.Where("user_id = ?", uid).Find(&tokens).Error; err != nil {
+				return err
+			}
+			var deleteIDs []int
+			for _, tok := range tokens {
+				scopes := tok.GetScopes()
+				if len(scopes) != 1 || scopes[0] != "managed_group:read" {
+					deleteIDs = append(deleteIDs, tok.Id)
+				}
+			}
+			if len(deleteIDs) > 0 {
+				res := tx.Where("id IN ? AND user_id = ?", deleteIDs, uid).Delete(&UserAccessToken{})
+				if res.Error != nil {
+					return res.Error
+				}
+				patDeleted = res.RowsAffected
+			}
+			if legacyCleared > 0 || patDeleted > 0 {
+				if _, err := IncrementUserAuthVersionWithTx(tx, uid); err != nil {
+					return err
+				}
+				payloadJSON, _ := common.Marshal(map[string]any{
+					"user_id":               uid,
+					"legacy_token_cleared":  legacyCleared,
+					"revoked_access_tokens": patDeleted,
+				})
+				if err := RecordSecurityAuditSync(tx, SecurityAuditEntry{
+					Category:     AuditCategorySecurity,
+					Action:       "group_manager.pat_cleanup",
+					EntityType:   "user",
+					EntityId:     uid,
+					TargetUserId: uid,
+					AuthMethod:   "system",
+					Payload:      string(payloadJSON),
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return totalLegacy, totalPATs, err
+		}
+		if legacyCleared > 0 || patDeleted > 0 {
+			totalLegacy += legacyCleared
+			totalPATs += patDeleted
+			affectedUsers = append(affectedUsers, uid)
+		}
+	}
+	for _, uid := range affectedUsers {
+		_ = PublishUserAuthCache(uid)
+		_ = InvalidateUserTokensCache(uid)
+	}
+	if totalLegacy > 0 || totalPATs > 0 {
+		common.SysLog(common.LogText("cleaned group manager disallowed tokens: users=%d legacy=%d pats=%d", len(affectedUsers), totalLegacy, totalPATs))
+	}
+	return totalLegacy, totalPATs, nil
 }
 
 // TouchUserAccessToken records the last use at most once per interval per token.

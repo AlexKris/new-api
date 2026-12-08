@@ -152,10 +152,12 @@ func convertResponsesResponseForClient(c *gin.Context, info *relaycommon.RelayIn
 		response.ID = responseID
 	}
 
+	// Missing upstream usage is never replaced by a local estimate; the
+	// billing path records it as pending review instead.
+	info.ResponsesUsageMissing = response.Usage == nil
 	usage := relayconvert.UsageFromResponsesUsage(response.Usage)
-	if usage == nil || usage.TotalTokens == 0 {
-		text := service.ExtractOutputTextFromResponses(response)
-		usage = service.ResponseText2Usage(c, text, info.UpstreamModelName, info.GetEstimatePromptTokens())
+	if usage == nil {
+		usage = &dto.Usage{}
 		response.Usage = relayconvert.UsageFromChatUsage(usage)
 	}
 
@@ -170,6 +172,7 @@ func convertResponsesResponseForClient(c *gin.Context, info *relaycommon.RelayIn
 }
 
 func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+	usageMissing := true
 	if resp == nil || resp.Body == nil {
 		return nil, types.NewOpenAIError(fmt.Errorf("invalid response"), types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
@@ -276,6 +279,12 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			return
 		}
 
+		switch streamResp.Type {
+		case "response.completed", "response.done", "response.incomplete":
+			if streamResp.Response != nil && streamResp.Response.Usage != nil {
+				usageMissing = false
+			}
+		}
 		if streamResp.Response != nil {
 			info.ObserveResponseModel(streamResp.Response.Model)
 		}
@@ -349,8 +358,8 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	}
 
 	usage := state.Usage()
-	if usage == nil || usage.TotalTokens == 0 {
-		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
+	if usage == nil {
+		usage = &dto.Usage{}
 		state.SetUsage(usage)
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
@@ -385,5 +394,6 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if info.RelayFormat == types.RelayFormatOpenAI {
 		helper.Done(c)
 	}
+	info.ResponsesUsageMissing = usageMissing
 	return usage, nil
 }

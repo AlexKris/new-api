@@ -7,7 +7,6 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -72,9 +71,9 @@ func TestResponsesUsageAccumulatorTerminalAccounting(t *testing.T) {
 	}
 }
 
-func TestResponsesUsageAccumulatorInterruptedTextFallback(t *testing.T) {
+func TestResponsesUsageAccumulatorInterruptedTextDoesNotEstimate(t *testing.T) {
 	for _, withUsage := range []bool{false, true} {
-		name := "disconnect without terminal usage"
+		name := "disconnect without terminal usage is marked missing"
 		if withUsage {
 			name = "failed response preserves native billing usage"
 		}
@@ -89,24 +88,26 @@ func TestResponsesUsageAccumulatorInterruptedTextFallback(t *testing.T) {
 				accumulator.Observe(&dto.ResponsesStreamResponse{Type: "response.failed", Response: &dto.OpenAIResponsesResponse{Usage: upstream}}, nil)
 			}
 			usage := accumulator.Finish()
-			assert.Equal(t, 1, usage.CompletionTokens)
+			// Streamed output never becomes a local completion estimate.
+			assert.Equal(t, 0, usage.CompletionTokens)
 			if withUsage {
+				assert.False(t, info.ResponsesUsageMissing)
 				assert.Equal(t, 20, usage.PromptTokens)
-				assert.Equal(t, 21, usage.TotalTokens)
+				assert.Equal(t, 20, usage.TotalTokens)
 				require.NotNil(t, usage.BillingUsage)
 				assert.Equal(t, dto.BillingUsageSourceOAIResponses, usage.BillingUsage.Source)
-				assert.True(t, usage.BillingUsage.Estimated)
 				canonical, ok := usage.BillingUsage.CanonicalUsage()
 				require.True(t, ok)
 				assert.Equal(t, 4, canonical.PromptTokensDetails.CachedTokens)
-				assert.Equal(t, 1, canonical.CompletionTokens)
+				assert.Equal(t, 0, canonical.CompletionTokens)
 			} else {
-				assert.Equal(t, 100, usage.PromptTokens)
-				assert.Equal(t, 101, usage.TotalTokens)
+				assert.True(t, info.ResponsesUsageMissing, "absent usage must be settled as pending review, not estimated")
+				assert.Equal(t, 0, usage.PromptTokens)
+				assert.Equal(t, 0, usage.TotalTokens)
 			}
 			accumulator.Observe(&dto.ResponsesStreamResponse{Type: "response.output_text.delta", Delta: " late output"}, nil)
 			assert.Equal(t, usage, accumulator.Finish())
-			assert.Equal(t, 1, usage.CompletionTokens)
+			assert.Equal(t, 0, usage.CompletionTokens)
 		})
 	}
 }
@@ -253,7 +254,7 @@ func TestApplyResponsesUsagePreservesBillingSnapshotAcrossPartialUpdates(t *test
 	assert.NotSame(t, src.BillingUsage, dst.BillingUsage)
 }
 
-func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
+func TestResponsesUsageAccumulatorMissingUsageIsNotEstimated(t *testing.T) {
 	const model = "gpt-4o"
 	const summary = "Inspect the repository before editing."
 	const arguments = `{"command":["bash","-lc","ls"]}`
@@ -272,15 +273,12 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 				{Type: "response.function_call_arguments.delta", Delta: arguments},
 				{Type: dto.ResponsesOutputTypeItemDone, Item: &dto.ResponsesOutput{Type: dto.BuildInCallFunctionCall, Name: "shell"}},
 			},
-			wantPrompt:     100,
-			wantCompletion: tokenkit.Count(model, summary+arguments),
 		},
 		{
 			name: "created only then disconnect bills the prompt",
 			events: []dto.ResponsesStreamResponse{
 				{Type: "response.created", Response: inProgress},
 			},
-			wantPrompt: 100,
 		},
 		{
 			name: "incomplete without usage bills the prompt",
@@ -288,7 +286,6 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 				{Type: "response.created", Response: inProgress},
 				{Type: "response.incomplete", Response: &dto.OpenAIResponsesResponse{Status: []byte(`"incomplete"`)}},
 			},
-			wantPrompt: 100,
 		},
 		{
 			name: "completed without usage estimates from terminal output",
@@ -302,8 +299,6 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 					}},
 				}},
 			},
-			wantPrompt:     100,
-			wantCompletion: tokenkit.Count(model, "final answer"),
 		},
 		{
 			name: "explicit failure without usage bills nothing",
@@ -334,6 +329,7 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 				accumulator.Observe(&tc.events[i], nil)
 			}
 			usage := accumulator.Finish()
+			assert.True(t, info.ResponsesUsageMissing, "a stream without reported usage must be marked for review")
 			assert.Equal(t, tc.wantPrompt, usage.PromptTokens)
 			assert.Equal(t, tc.wantCompletion, usage.CompletionTokens)
 			assert.Equal(t, tc.wantPrompt+tc.wantCompletion, usage.TotalTokens)

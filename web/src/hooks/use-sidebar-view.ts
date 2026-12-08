@@ -48,21 +48,60 @@ export function useSidebarView(): ResolvedSidebarView {
   const { t } = useTranslation()
   const pathname = useLocation({ select: (l) => l.pathname })
   const userRole = useAuthStore((s) => s.auth.user?.role)
+  const managedGroupUsage = useAuthStore(
+    (s) => s.auth.user?.permissions?.managed_group_usage === true
+  )
   const rootSidebarData = useSidebarData()
   const configFilteredRoot = useSidebarConfig(rootSidebarData.navGroups)
 
   const rootNavGroups = useMemo<NavGroup[]>(() => {
+    if (managedGroupUsage) {
+      const requiredItems = rootSidebarData.navGroups
+        .find((group) => group.id === 'general')
+        ?.items.filter(
+          (item) =>
+            item.url === '/dashboard/managed-groups' ||
+            item.url === '/usage-logs/common'
+        )
+      const profileItem = configFilteredRoot
+        .find((group) => group.id === 'personal')
+        ?.items.find((item) => item.url === '/profile')
+      const groups: NavGroup[] = []
+      if (requiredItems && requiredItems.length > 0) {
+        groups.push({
+          id: 'general',
+          title: t('General'),
+          items: requiredItems,
+        })
+      }
+      if (profileItem) {
+        groups.push({
+          id: 'personal',
+          title: t('Personal'),
+          items: [profileItem],
+        })
+      }
+      return groups
+    }
     const role = userRole ?? ROLE.GUEST
     const isAdmin = role >= ROLE.ADMIN
     return configFilteredRoot
       .filter((group) => (group.id === 'admin' ? isAdmin : true))
       .map((group) => {
         const items = group.items.filter(
-          (item) => item.requiredRole === undefined || role >= item.requiredRole
+          (item) =>
+            item.url !== '/dashboard/managed-groups' &&
+            (item.requiredRole === undefined || role >= item.requiredRole)
         )
         return items.length === group.items.length ? group : { ...group, items }
       })
-  }, [configFilteredRoot, userRole])
+  }, [
+    configFilteredRoot,
+    managedGroupUsage,
+    rootSidebarData.navGroups,
+    t,
+    userRole,
+  ])
 
   const view = resolveSidebarView(pathname)
 

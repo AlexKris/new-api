@@ -5,13 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/datamask"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -202,8 +206,28 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 	if err != nil {
 		common.SysError(common.LogText("error marshalling stream response: %s", err.Error()))
 	} else {
+		service.CaptureRelayCallResponse(c, []byte(fmt.Sprintf("event: %s\ndata: %s\n\n", resp.Type, string(jsonData))), http.StatusOK)
+		outData := string(jsonData)
+		if unmask, ok := common.GetContextKeyType[*datamask.ResponseUnmaskSession](c, constant.ContextKeyDataMaskingUnmask); ok && unmask != nil {
+			patched, preType, preData := unmask.UnmaskStreamEventJSON(jsonData)
+			if preType != "" && preData != "" {
+				for line := range strings.SplitSeq(preData, "\n") {
+					if line == "" {
+						continue
+					}
+					c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", preType)})
+					c.Render(-1, common.CustomEvent{Data: "data: " + line})
+				}
+			}
+			outData = string(patched)
+			if resp.Type == "message_stop" {
+				if unresolved := unmask.TakeUnresolvedCount(); unresolved > 0 {
+					logger.LogWarn(c, common.LogText("data masking response left %d placeholder(s) unresolved", unresolved))
+				}
+			}
+		}
 		c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
-		c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
+		c.Render(-1, common.CustomEvent{Data: "data: " + outData})
 	}
 	_ = FlushWriter(c)
 	return nil
@@ -214,6 +238,25 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) {
 		return
 	}
 
+	service.CaptureRelayCallResponse(c, []byte(fmt.Sprintf("event: %s\ndata: %s\n\n", resp.Type, data)), http.StatusOK)
+	if unmask, ok := common.GetContextKeyType[*datamask.ResponseUnmaskSession](c, constant.ContextKeyDataMaskingUnmask); ok && unmask != nil {
+		patched, preType, preData := unmask.UnmaskStreamEventJSON([]byte(data))
+		if preType != "" && preData != "" {
+			for line := range strings.SplitSeq(preData, "\n") {
+				if line == "" {
+					continue
+				}
+				c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", preType)})
+				c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("data: %s\n", line)})
+			}
+		}
+		data = string(patched)
+		if resp.Type == "message_stop" {
+			if unresolved := unmask.TakeUnresolvedCount(); unresolved > 0 {
+				logger.LogWarn(c, common.LogText("data masking response left %d placeholder(s) unresolved", unresolved))
+			}
+		}
+	}
 	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
 	c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("data: %s\n", data)})
 	_ = FlushWriter(c)
@@ -224,6 +267,42 @@ func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data st
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
+	service.CaptureRelayCallResponse(c, []byte(fmt.Sprintf("event: %s\ndata: %s\n\n", resp.Type, data)), http.StatusOK)
+	if unmask, ok := common.GetContextKeyType[*datamask.ResponseUnmaskSession](c, constant.ContextKeyDataMaskingUnmask); ok && unmask != nil {
+		patched, preType, preData := unmask.UnmaskStreamEventJSON([]byte(data))
+		if preType != "" && preData != "" {
+			for line := range strings.SplitSeq(preData, "\n") {
+				if line == "" {
+					continue
+				}
+				evtType := preType
+				// When multiple Responses slot types drain simultaneously before incomplete/completed,
+				// extract each synthetic event's exact "type" value.
+				if strings.HasPrefix(line, `{"type":"`) {
+					if rest := line[len(`{"type":"`):]; len(rest) > 0 {
+						if q := strings.IndexByte(rest, '"'); q > 0 {
+							evtType = rest[:q]
+						}
+					}
+				}
+				preEvent := common.CustomEvent{Data: fmt.Sprintf("event: %s\n", evtType)}
+				if err := preEvent.Render(c.Writer); err != nil {
+					return err
+				}
+				preEvent.Data = fmt.Sprintf("data: %s", line)
+				if err := preEvent.Render(c.Writer); err != nil {
+					return err
+				}
+			}
+		}
+		data = string(patched)
+		if resp.Type == "response.completed" || resp.Type == "response.done" || resp.Type == "response.incomplete" ||
+			resp.Type == "response.failed" || resp.Type == "response.cancelled" || resp.Type == "response.canceled" {
+			if unresolved := unmask.TakeUnresolvedCount(); unresolved > 0 {
+				logger.LogWarn(c, common.LogText("data masking response left %d placeholder(s) unresolved", unresolved))
+			}
+		}
+	}
 	event := common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)}
 	if err := event.Render(c.Writer); err != nil {
 		return err
@@ -244,6 +323,27 @@ func StringData(c *gin.Context, str string) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
+	service.CaptureRelayCallResponse(c, []byte("data: "+str+"\n\n"), http.StatusOK)
+	if unmask, ok := common.GetContextKeyType[*datamask.ResponseUnmaskSession](c, constant.ContextKeyDataMaskingUnmask); ok && unmask != nil {
+		if str == "[DONE]" {
+			for _, extra := range unmask.FlushPendingChatChunks() {
+				c.Render(-1, common.CustomEvent{Data: "data: " + extra})
+			}
+			if unresolved := unmask.TakeUnresolvedCount(); unresolved > 0 {
+				logger.LogWarn(c, common.LogText("data masking response left %d placeholder(s) unresolved", unresolved))
+			}
+		} else {
+			patched, preType, preData := unmask.UnmaskStreamEventJSON([]byte(str))
+			if preType == "chat.completion.chunk" && preData != "" {
+				for extra := range strings.SplitSeq(preData, "\n") {
+					if extra != "" {
+						c.Render(-1, common.CustomEvent{Data: "data: " + extra})
+					}
+				}
+			}
+			str = string(patched)
+		}
+	}
 	c.Render(-1, common.CustomEvent{Data: "data: " + str})
 	return FlushWriter(c)
 }

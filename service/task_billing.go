@@ -38,7 +38,9 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 				}
 			}
 		}
-		if snap := info.TieredBillingSnapshot; snap != nil {
+		// Submission facts are estimates; without measured usage they are not
+		// presented as the billing parameters of the charge.
+		if snap := info.TieredBillingSnapshot; snap != nil && !info.TaskUsageMissing {
 			for key, value := range snap.UsageFacts {
 				contents = append(contents, fmt.Sprintf("%s: %v", key, value))
 			}
@@ -46,6 +48,9 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		if len(contents) > 0 {
 			logContent = append(logContent, common.NewMessage("Billing parameters: {{params}}", map[string]any{"params": strings.Join(contents, ", ")}))
 		}
+	}
+	if info.TaskUsageMissing {
+		logContent = append(logContent, common.NewMessage("Upstream returned no usage; token cost was not charged from the local estimate and is pending review"))
 	}
 	other := model.NewLogOther()
 	other.SetPublic("is_task", true)
@@ -69,12 +74,20 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		other.SetPublic("billing_mode", "tiered_expr")
 		other.SetPublic("expr_b64", base64.StdEncoding.EncodeToString([]byte(snap.ExprString)))
 		other.SetPublic("matched_tier", snap.EstimatedTier)
-		if len(snap.UsageFacts) > 0 {
-			other.SetPublic("usage_facts", snap.UsageFacts)
+		if info.TaskUsageMissing {
+			other.SetAdmin("estimated_usage_facts", snap.UsageFacts)
+		} else {
+			if len(snap.UsageFacts) > 0 {
+				other.SetPublic("usage_facts", snap.UsageFacts)
+			}
+			setTaskImageCount(other, snap.UsageFacts["image_count"])
 		}
-		setTaskImageCount(other, snap.UsageFacts["image_count"])
 	} else {
 		setTaskImageCount(other, info.PriceData.OtherRatios()["image_count"])
+	}
+	if info.TaskUsageMissing {
+		other.SetAdmin("usage_billing_path", "upstream-usage-missing")
+		other.SetAdmin("token_billing_status", "pending_review")
 	}
 	appendTaskLogInfo(task, other)
 	attachQuotaSaturation(c, info, other)

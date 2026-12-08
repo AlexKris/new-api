@@ -1333,7 +1333,10 @@ test('quick options show only applicable shortcuts when the provider changes', a
   render(<ConfigurationHarness />)
   await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
   let quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  expect(quick.getAllByRole('switch')).toHaveLength(5)
+  expect(quick.getAllByRole('switch')).toHaveLength(6)
+  expect(
+    quick.queryByRole('switch', { name: 'Data masking' })
+  ).not.toBeInTheDocument()
   expect(
     quick.queryByRole('switch', { name: 'Force Format' })
   ).not.toBeInTheDocument()
@@ -1351,7 +1354,7 @@ test('quick options show only applicable shortcuts when the provider changes', a
   await user.click(screen.getByRole('button', { name: 'Change provider' }))
   await user.click(screen.getByRole('option', { name: /^DeepSeek / }))
   quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  expect(quick.getAllByRole('switch')).toHaveLength(4)
+  expect(quick.getAllByRole('switch')).toHaveLength(5)
   expect(
     quick.queryByRole('switch', { name: 'Responses WebSocket' })
   ).not.toBeInTheDocument()
@@ -1361,6 +1364,9 @@ test('quick options show only applicable shortcuts when the provider changes', a
   await user.click(screen.getByRole('option', { name: /Video A/ }))
   quick = within(screen.getByRole('group', { name: 'Quick options' }))
   expect(quick.getAllByRole('switch')).toHaveLength(1)
+  expect(
+    quick.queryByRole('switch', { name: 'Data masking' })
+  ).not.toBeInTheDocument()
   expect(
     quick.getByRole('switch', { name: 'Auto-disable channel' })
   ).toBeChecked()
@@ -2769,7 +2775,7 @@ test('on wide screens the quick options move into the header as a compact toggle
   await screen.findByDisplayValue('Existing channel')
   const quick = screen.getByRole('group', { name: 'Quick options' })
   expect(quick.closest('[data-slot="sheet-header"]')).not.toBeNull()
-  expect(within(quick).getAllByRole('switch')).toHaveLength(5)
+  expect(within(quick).getAllByRole('switch')).toHaveLength(6)
   // Second header row: status badge and description on the left, toggles right.
   const statusRow = quick.parentElement
   if (!statusRow) throw new Error('status row missing')
@@ -3028,4 +3034,61 @@ test('AWS interface selection is disabled without sensitive channel write permis
   expect(
     await screen.findByRole('combobox', { name: 'AWS API' })
   ).toBeDisabled()
+})
+
+test('Routing model mapping block exposes bill_by_mapped_model, saves it to setting JSON, and locks without sensitive write permission', async () => {
+  editingChannel = {
+    ...editingChannel,
+    models: 'gpt-6-astra,gpt-6.1-sol',
+    model_mapping: '{"gpt-6-astra":"gpt-6.1-sol"}',
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  const { unmount } = render(
+    <ConfigurationHarness currentRow={editingChannel} />
+  )
+
+  const routingTab = await screen.findByRole('tab', { name: /Routing/ })
+  await user.click(routingTab)
+  const mappingGroup = screen.getByRole('group', { name: 'Model Mapping' })
+  const mappedBillingSwitch = within(mappingGroup).getByRole('switch', {
+    name: 'Bill by mapped model',
+  })
+  expect(mappedBillingSwitch).not.toBeChecked()
+  await user.click(mappedBillingSwitch)
+  expect(mappedBillingSwitch).toBeChecked()
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { setting: string }
+  expect(JSON.parse(payload.setting)).toMatchObject({
+    bill_by_mapped_model: true,
+  })
+  unmount()
+
+  editingChannel = {
+    ...editingChannel,
+    setting: '{"bill_by_mapped_model":true}',
+  }
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: {
+        id: 10,
+        username: 'operator',
+        role: ROLE.ADMIN,
+        permissions: {
+          admin_permissions: { channel: { read: true, write: true } },
+        },
+      },
+    },
+  })
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await user.click(await screen.findByRole('tab', { name: /Routing/ }))
+  const lockedSwitch = within(
+    screen.getByRole('group', { name: 'Model Mapping' })
+  ).getByRole('switch', { name: 'Bill by mapped model' })
+  expect(lockedSwitch).toBeChecked()
+  expect(lockedSwitch).toHaveAttribute('aria-disabled', 'true')
 })

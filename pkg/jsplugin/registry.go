@@ -132,6 +132,14 @@ func (m Meta) PreservesJSONOrder() bool {
 	return slices.Contains(m.RequiredCapabilities, CapabilityJSONOrder)
 }
 
+// ReportsMissingUsage reports whether the plugin declared usage-missing@1: an
+// immediate completion whose extractUsageOnComplete returns
+// {usageMissing: true} settles at zero and is logged as pending review,
+// instead of keeping the reservation the host estimated at submission.
+func (m Meta) ReportsMissingUsage() bool {
+	return slices.Contains(m.RequiredCapabilities, CapabilityUsageMissing)
+}
+
 // JSONTextMember names the member of a hook result (a decoded requestBody, a
 // request descriptor's body) that the host also takes as JSON text, for a
 // plugin that preserves JSON order; it is empty for other plugins.

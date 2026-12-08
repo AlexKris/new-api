@@ -92,6 +92,21 @@ func TestResponsesResponseToChatCompletionsPreservesTextAndToolCalls(t *testing.
 	assert.Equal(t, 7, usage.TotalTokens)
 }
 
+func TestUsageFromResponsesUsageMapsReasoningTokens(t *testing.T) {
+	usage := UsageFromResponsesUsage(&dto.Usage{
+		InputTokens:  10,
+		OutputTokens: 4,
+		OutputTokensDetails: &dto.OutputTokenDetails{
+			ReasoningTokens: 3,
+		},
+	})
+
+	require.NotNil(t, usage)
+	assert.Equal(t, 10, usage.PromptTokens)
+	assert.Equal(t, 4, usage.CompletionTokens)
+	assert.Equal(t, 3, usage.CompletionTokenDetails.ReasoningTokens)
+}
+
 func TestResponsesResponseToChatCompletionsPreservesReasoningSummary(t *testing.T) {
 	resp := &dto.OpenAIResponsesResponse{
 		ID:     "resp_1",

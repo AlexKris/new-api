@@ -20,6 +20,7 @@ import type { FieldErrors, FieldPath } from 'react-hook-form'
 
 import {
   CHANNEL_TYPE_OLLAMA,
+  CHANNEL_TYPE_TASK_PLUGIN,
   CLAUDE_FIELD_PASSTHROUGH_TYPES,
   MODEL_FETCHABLE_TYPES,
   OPENAI_FIELD_PASSTHROUGH_TYPES,
@@ -45,7 +46,10 @@ export type ChannelConfigurationStatus =
   | 'error'
 
 const CONFIGURATION_BLOCKS = {
-  modelMapping: { section: 'routing', fields: ['model_mapping'] },
+  modelMapping: {
+    section: 'routing',
+    fields: ['model_mapping', 'bill_by_mapped_model'],
+  },
   routingStrategy: {
     section: 'routing',
     fields: ['priority', 'weight', 'test_model', 'auto_ban'],
@@ -61,6 +65,7 @@ const CONFIGURATION_BLOCKS = {
       'thinking_to_content',
       'pass_through_body_enabled',
       'responses_websocket_enabled',
+      'data_masking_policy',
       'ollama_openai_chat',
       'system_prompt',
       'system_prompt_override',
@@ -139,7 +144,11 @@ export function getChannelConfigurationState(
   const openaiPassthrough = OPENAI_FIELD_PASSTHROUGH_TYPES.has(values.type)
   const claudePassthrough = CLAUDE_FIELD_PASSTHROUGH_TYPES.has(values.type)
   const configured: Record<ChannelConfigurationBlock, boolean> = {
-    modelMapping: hasConfiguredJson(values.model_mapping),
+    modelMapping:
+      hasConfiguredJson(values.model_mapping) ||
+      Boolean(
+        values.type !== CHANNEL_TYPE_TASK_PLUGIN && values.bill_by_mapped_model
+      ),
     routingStrategy: Boolean(
       values.priority ||
       values.weight ||
@@ -157,6 +166,9 @@ export function getChannelConfigurationState(
         values.pass_through_body_enabled) ||
       (supportsResponsesWebSocket(values.type) &&
         values.responses_websocket_enabled) ||
+      (values.type !== CHANNEL_TYPE_TASK_PLUGIN &&
+        values.data_masking_policy &&
+        values.data_masking_policy !== 'unset') ||
       (values.type === CHANNEL_TYPE_OLLAMA && values.ollama_openai_chat) ||
       values.system_prompt?.trim() ||
       values.system_prompt_override

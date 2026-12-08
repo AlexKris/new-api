@@ -1,7 +1,9 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -51,6 +53,7 @@ func getSelfFlowQuotaData(startTime int64, endTime int64, userID int) ([]*FlowQu
 	if err != nil {
 		return nil, err
 	}
+	rows = mergeFlowQuotaDataAliases(rows)
 	return rows, fillFlowTokenNames(rows)
 }
 
@@ -68,6 +71,7 @@ func getAdminFlowQuotaData(startTime int64, endTime int64, username string) ([]*
 	if err != nil {
 		return nil, err
 	}
+	rows = mergeFlowQuotaDataAliases(rows)
 	return rows, fillFlowChannelNames(rows)
 }
 
@@ -85,10 +89,66 @@ func getRootFlowQuotaData(startTime int64, endTime int64, username string) ([]*F
 	if err != nil {
 		return nil, err
 	}
+	rows = mergeFlowQuotaDataAliases(rows)
 	if err := fillFlowTokenNames(rows); err != nil {
 		return rows, err
 	}
 	return rows, fillFlowChannelNames(rows)
+}
+
+type flowMergeKey struct {
+	userID    int
+	username  string
+	nodeName  string
+	tokenID   int
+	useGroup  string
+	channelID int
+	modelName string
+}
+
+func mergeFlowQuotaDataAliases(rows []*FlowQuotaData) []*FlowQuotaData {
+	if len(rows) == 0 {
+		return rows
+	}
+	aliasMap := ResolveAllGroupAliasMap()
+	if len(aliasMap) == 0 {
+		return rows
+	}
+	anyRemapped := false
+	for _, r := range rows {
+		if cName, ok := aliasMap[r.UseGroup]; ok {
+			r.UseGroup = cName
+			anyRemapped = true
+		}
+	}
+	if !anyRemapped {
+		return rows
+	}
+	merged := make([]*FlowQuotaData, 0, len(rows))
+	idxByKey := make(map[flowMergeKey]int, len(rows))
+	for _, r := range rows {
+		key := flowMergeKey{
+			userID:    r.UserID,
+			username:  r.Username,
+			nodeName:  r.NodeName,
+			tokenID:   r.TokenID,
+			useGroup:  r.UseGroup,
+			channelID: r.ChannelID,
+			modelName: r.ModelName,
+		}
+		if idx, exists := idxByKey[key]; exists {
+			merged[idx].Count += r.Count
+			merged[idx].Quota += r.Quota
+			merged[idx].TokenUsed += r.TokenUsed
+		} else {
+			idxByKey[key] = len(merged)
+			merged = append(merged, r)
+		}
+	}
+	slices.SortFunc(merged, func(a, b *FlowQuotaData) int {
+		return cmp.Compare(b.Quota, a.Quota)
+	})
+	return merged
 }
 
 func fillFlowTokenNames(rows []*FlowQuotaData) error {

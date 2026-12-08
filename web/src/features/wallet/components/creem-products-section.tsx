@@ -41,9 +41,11 @@ export function CreemProductsSection({
   if (loading) {
     return (
       <div className='grid grid-cols-2 gap-2 sm:grid-cols-2 sm:gap-3 md:grid-cols-3'>
-        {Array.from({ length: 3 }).map((_, i) => (
-          <Skeleton key={i} className='h-24 rounded-lg' />
-        ))}
+        {['product-primary', 'product-secondary', 'product-tertiary'].map(
+          (id) => (
+            <Skeleton key={id} className='h-24 rounded-lg' />
+          )
+        )}
       </div>
     )
   }

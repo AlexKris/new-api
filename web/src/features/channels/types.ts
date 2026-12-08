@@ -79,6 +79,11 @@ export type Channel = z.infer<typeof channelSchema>
 // Channel Settings Types
 // ============================================================================
 
+export type ChannelDataMaskingPolicy =
+  | 'unset'
+  | 'required'
+  | 'trusted_plaintext'
+
 export interface ChannelSettings {
   task_plugin_key?: string
   task_extend_plugin_keys?: string[]
@@ -92,6 +97,9 @@ export interface ChannelSettings {
   http_protocol?: 'auto' | 'http1' | string
   http2_connection_shards?: number
   tls_insecure_skip_verify?: boolean
+  data_masking_enabled?: boolean
+  data_masking_policy?: ChannelDataMaskingPolicy
+  bill_by_mapped_model?: boolean
 }
 
 export interface ChannelOtherSettings {

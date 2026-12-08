@@ -42,6 +42,7 @@ import { cn } from '@/lib/utils'
 
 type DataTableFacetedFilterProps<TData, TValue> = {
   column?: Column<TData, TValue>
+  filterValue?: string[]
   title?: string
   options: {
     label: string
@@ -56,13 +57,15 @@ type DataTableFacetedFilterProps<TData, TValue> = {
 
 function DataTableFacetedFilterInner<TData, TValue>({
   column,
+  filterValue: filterValueProp,
   title,
   options,
   singleSelect = false,
 }: DataTableFacetedFilterProps<TData, TValue>) {
   const { t } = useTranslation()
   const facets = column?.getFacetedUniqueValues()
-  const filterValue = column?.getFilterValue() as string[] | undefined
+  const filterValue =
+    filterValueProp ?? (column?.getFilterValue() as string[] | undefined)
   const selectedValues = new Set(filterValue)
 
   const handleOptionSelect = (optionValue: string) => {

@@ -8,12 +8,15 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
+	"gorm.io/gorm"
 )
 
 const (
 	AccessTokenGroupPersonal = "personal"
 	AccessTokenGroupAdmin    = "admin"
 	AccessTokenGroupSystem   = "system"
+
+	AccessTokenScopeManagedGroupRead = "managed_group:read"
 
 	AccessTokenMaxPerUser        = 20
 	AccessTokenDefaultExpiryDays = 30
@@ -24,16 +27,18 @@ const (
 var (
 	ErrAccessTokenScopeInvalid   = errors.New("access token scope is invalid")
 	ErrAccessTokenScopeForbidden = errors.New("access token scope cannot be granted")
+	ErrManagedGroupPATDisabled   = errors.New("managed group access tokens are currently disabled")
 )
 
 // AccessTokenResource mirrors authz.ResourceDefinition so both catalogs share
 // one JSON shape and one frontend matrix component.
 type AccessTokenResource struct {
-	Resource string                   `json:"resource"`
-	LabelKey string                   `json:"label_key"`
-	Actions  []authz.ActionDefinition `json:"actions"`
-	group    string
-	minRole  int
+	Resource         string                   `json:"resource"`
+	LabelKey         string                   `json:"label_key"`
+	Actions          []authz.ActionDefinition `json:"actions"`
+	group            string
+	minRole          int
+	groupManagerOnly bool
 }
 
 type AccessTokenCatalogGroup struct {
@@ -68,6 +73,9 @@ var accessTokenStaticResources = []AccessTokenResource{
 	{Resource: "wallet", LabelKey: "Wallet", group: AccessTokenGroupPersonal, minRole: common.RoleCommonUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View balance, top-up records, subscriptions, and referral information."),
 		accessTokenEdit("Top up, pay for subscriptions, check in, and transfer referral rewards."),
+	}},
+	{Resource: "managed_group", LabelKey: "Managed groups", group: AccessTokenGroupPersonal, minRole: common.RoleCommonUser, groupManagerOnly: true, Actions: []authz.ActionDefinition{
+		accessTokenView("View usage statistics and metadata logs for your assigned managed groups."),
 	}},
 	{Resource: "account_security", LabelKey: "Account security", group: AccessTokenGroupPersonal, minRole: common.RoleCommonUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View Passkey, two-factor, and sign-in binding status."),
@@ -120,22 +128,82 @@ func AccessTokenScopeOf(permission authz.Permission) string {
 }
 
 // AccessTokenCatalog lists the scopes this user may grant right now, grouped
-// for display. Resources without a grantable action and empty groups are
-// omitted.
-func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
+// for display. Group manager membership errors fail closed rather than falling
+// back to the ordinary user catalog.
+func AccessTokenCatalog(userID, role int) ([]AccessTokenCatalogGroup, error) {
+	return AccessTokenCatalogInTx(nil, userID, role)
+}
+
+// AccessTokenCatalogInTx evaluates the grantable catalog using tx when non-nil
+// so transactional PAT creation/updates see uncommitted or freshly committed
+// role, group_manager_scopes, and casbin_rule state under the users row lock.
+func AccessTokenCatalogInTx(tx *gorm.DB, userID, role int) ([]AccessTokenCatalogGroup, error) {
+	isGroupManager := false
+	if role == common.RoleCommonUser {
+		db := tx
+		if db == nil {
+			db = model.DB
+		}
+		if db != nil && userID > 0 {
+			var err error
+			isGroupManager, err = model.HasGroupManagerScopesWithTx(db, userID)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	resources := map[string][]AccessTokenResource{}
+	if isGroupManager {
+		if !common.IsManagedGroupPATEnabled() {
+			return []AccessTokenCatalogGroup{}, nil
+		}
+		for _, resource := range accessTokenStaticResources {
+			if !resource.groupManagerOnly {
+				continue
+			}
+			resource.Actions = slices.Clone(resource.Actions)
+			resources[resource.group] = append(resources[resource.group], resource)
+		}
+		groups := make([]AccessTokenCatalogGroup, 0, 1)
+		if len(resources[AccessTokenGroupPersonal]) > 0 {
+			groups = append(groups, AccessTokenCatalogGroup{
+				Group:     AccessTokenGroupPersonal,
+				Resources: resources[AccessTokenGroupPersonal],
+			})
+		}
+		return groups, nil
+	}
+
 	for _, resource := range accessTokenStaticResources {
-		if role < resource.minRole {
+		if resource.groupManagerOnly || role < resource.minRole {
 			continue
 		}
 		resource.Actions = slices.Clone(resource.Actions)
 		resources[resource.group] = append(resources[resource.group], resource)
 	}
 	if role >= common.RoleAdminUser {
+		var txAllowed map[string]bool
+		if tx != nil && role < common.RoleRootUser {
+			perms, err := authz.EffectivePermissionsInTx(tx, userID, role)
+			if err != nil {
+				return nil, err
+			}
+			txAllowed = make(map[string]bool, len(perms))
+			for _, p := range perms {
+				txAllowed[p] = true
+			}
+		}
 		for _, definition := range authz.Catalog() {
 			resource := AccessTokenResource{Resource: definition.Resource, LabelKey: definition.LabelKey}
 			for _, action := range definition.Actions {
-				if authz.Can(userID, role, authz.Permission{Resource: definition.Resource, Action: action.Action}) {
+				allowed := false
+				if txAllowed != nil {
+					allowed = txAllowed[definition.Resource+accessTokenScopeSeparator+action.Action]
+				} else {
+					allowed = authz.Can(userID, role, authz.Permission{Resource: definition.Resource, Action: action.Action})
+				}
+				if allowed {
 					resource.Actions = append(resource.Actions, action)
 				}
 			}
@@ -150,7 +218,7 @@ func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
 			groups = append(groups, AccessTokenCatalogGroup{Group: group, Resources: resources[group]})
 		}
 	}
-	return groups
+	return groups, nil
 }
 
 // AccessTokenScopeDictionary lists every resource a token scope can name,
@@ -172,12 +240,36 @@ func AccessTokenScopeDictionary() []AccessTokenResource {
 // NormalizeAccessTokenScopes validates a requested grant against the catalog
 // the user sees and returns it trimmed, de-duplicated and sorted.
 func NormalizeAccessTokenScopes(userID, role int, scopes []string) ([]string, error) {
+	return NormalizeAccessTokenScopesInTx(nil, userID, role, scopes)
+}
+
+// NormalizeAccessTokenScopesInTx validates a requested grant inside tx.
+func NormalizeAccessTokenScopesInTx(tx *gorm.DB, userID, role int, scopes []string) ([]string, error) {
 	normalized, ok := NormalizeAccessTokenScopeList(scopes)
 	if !ok {
 		return nil, ErrAccessTokenScopeInvalid
 	}
+	if role == common.RoleCommonUser && !common.IsManagedGroupPATEnabled() {
+		db := tx
+		if db == nil {
+			db = model.DB
+		}
+		if db != nil && userID > 0 {
+			isGroupManager, err := model.HasGroupManagerScopesWithTx(db, userID)
+			if err != nil {
+				return nil, err
+			}
+			if isGroupManager {
+				return nil, ErrManagedGroupPATDisabled
+			}
+		}
+	}
+	catalog, err := AccessTokenCatalogInTx(tx, userID, role)
+	if err != nil {
+		return nil, err
+	}
 	grantable := make(map[string]bool)
-	for _, group := range AccessTokenCatalog(userID, role) {
+	for _, group := range catalog {
 		for _, resource := range group.Resources {
 			for _, action := range resource.Actions {
 				grantable[resource.Resource+accessTokenScopeSeparator+action.Action] = true
@@ -194,6 +286,14 @@ func NormalizeAccessTokenScopes(userID, role int, scopes []string) ([]string, er
 		return nil, ErrAccessTokenScopeForbidden
 	}
 	return normalized, nil
+}
+
+func IsGroupManagerOnlyScopes(scopes []string) bool {
+	return len(scopes) == 1 && scopes[0] == AccessTokenScopeManagedGroupRead
+}
+
+func HasManagedGroupScope(scopes []string) bool {
+	return slices.Contains(scopes, AccessTokenScopeManagedGroupRead)
 }
 
 func knownAccessTokenScope(scope string) bool {

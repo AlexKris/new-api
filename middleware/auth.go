@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
@@ -147,6 +148,45 @@ func RootAuth() func(c *gin.Context) {
 	}
 }
 
+// RejectGroupManager denies dashboard capabilities that group managers do not
+// receive. Scope membership is always read from the database and fails closed.
+func RejectGroupManager() func(c *gin.Context) {
+	return func(c *gin.Context) {
+		hasScopes, err := model.HasGroupManagerScopes(c.GetInt("id"))
+		if err != nil {
+			common.SysLog("failed to load group manager scopes: " + err.Error())
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgDatabaseError)})
+			return
+		}
+		if hasScopes {
+			abortWithWebMessage(c, http.StatusForbidden, "GROUP_MANAGER_READ_ONLY", common.NewMessage("Unauthorized, insufficient privileges"))
+			return
+		}
+		c.Next()
+	}
+}
+
+func TokenManagementAuth() func(c *gin.Context) {
+	return func(c *gin.Context) {
+		hasScopes, err := model.HasGroupManagerScopes(c.GetInt("id"))
+		if err != nil {
+			common.SysLog("failed to load group manager scopes: " + err.Error())
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgDatabaseError)})
+			return
+		}
+		if hasScopes {
+			abortWithWebMessage(c, http.StatusForbidden, "GROUP_MANAGER_READ_ONLY", common.NewMessage("Unauthorized, insufficient privileges"))
+			return
+		}
+		scope := model.UserTokenScope(c.GetInt("id"))
+		if c.GetInt("role") == common.RoleRootUser {
+			scope = model.AllUserTokenScope()
+		}
+		common.SetContextKey(c, constant.ContextKeyTokenManagementScope, scope)
+		c.Next()
+	}
+}
+
 // GetAuthIdentity returns a dashboard session identity. PAT-authenticated
 // requests intentionally have no SessionID and cannot manage browser sessions.
 func GetAuthIdentity(c *gin.Context) (service.AuthIdentity, bool) {
@@ -237,11 +277,13 @@ func classifyDashboardCredential(c *gin.Context) (*model.UserBase, service.AuthI
 // accessTokenLookup is the per-request result of resolving an opaque dashboard
 // credential. A nil user with a nil err means the value is not a PAT.
 type accessTokenLookup struct {
-	ref    string
-	legacy bool
-	token  *model.UserAccessToken
-	user   *model.UserBase
-	err    error
+	ref                 string
+	legacy              bool
+	token               *model.UserAccessToken
+	user                *model.UserBase
+	err                 error
+	groupManagerChecked bool
+	isGroupManager      bool
 }
 
 // lookupAccessToken resolves raw once per request, so the access audit and
@@ -284,11 +326,77 @@ func requestAccessTokenLookup(c *gin.Context) *accessTokenLookup {
 }
 
 // enforceAccessTokenRoute applies the route's access token rule (fail closed:
-// scoped tokens cannot call undeclared routes). With abort set it writes the
-// 403 response and records the reason in the access audit.
+// scoped tokens cannot call undeclared routes, and group-manager PATs are
+// restricted exclusively to strict ["managed_group:read"] grants on declared
+// managed_group:read routes — never mixed scopes, never legacy tokens, and
+// never accessTokenRuleAny routes).
 func enforceAccessTokenRoute(c *gin.Context, lookup *accessTokenLookup, abort bool) bool {
 	key := c.Request.Method + " " + c.FullPath()
 	rule, declared := AccessTokenRouteRule(key)
+
+	isGroupManager := false
+	if lookup != nil && lookup.user != nil && lookup.user.Role == common.RoleCommonUser && model.DB != nil {
+		if !lookup.groupManagerChecked {
+			hasScopes, err := model.HasGroupManagerScopes(lookup.user.Id)
+			if err != nil {
+				common.SysError(common.LogText("failed to check group manager scopes during PAT auth: %s", err.Error()))
+				if abort {
+					setAccessTokenAuditParam(c, "failure_reason", "internal_error")
+					abortWithWebMessage(c, http.StatusInternalServerError, "AUTH_INTERNAL_ERROR", common.NewMessage("Database error, please contact the administrator"))
+				}
+				return false
+			}
+			lookup.isGroupManager = hasScopes
+			lookup.groupManagerChecked = true
+		}
+		isGroupManager = lookup.isGroupManager
+	}
+
+	var scopes []string
+	if lookup != nil && !lookup.legacy && lookup.token != nil {
+		scopes = lookup.token.GetScopes()
+	}
+
+	// Strict group-manager PAT isolation (G5 / Appendix §2.2):
+	// - When paused (MANAGED_GROUP_PAT_ENABLED=false), fail closed with 503.
+	// - Legacy tokens and mixed/non-managed_group:read PATs are rejected on ALL routes.
+	// - Strict ["managed_group:read"] PATs are rejected on every non-managed_group:read
+	//   route, including accessTokenRuleAny routes (/api/verify*, /api/pricing, etc.).
+	if isGroupManager || (!lookup.legacy && service.HasManagedGroupScope(scopes)) {
+		if !common.IsManagedGroupPATEnabled() {
+			if abort {
+				setAccessTokenAuditParam(c, "failure_reason", "feature_disabled")
+				abortWithWebMessage(c, http.StatusServiceUnavailable, "FEATURE_DISABLED", common.NewMessage("Managed group access tokens are currently disabled."))
+			}
+			return false
+		}
+		if !isGroupManager || lookup.legacy || !service.IsGroupManagerOnlyScopes(scopes) {
+			if abort {
+				setAccessTokenAuditParam(c, "failure_reason", "scope_denied")
+				abortWithWebMessage(c, http.StatusForbidden, "ACCESS_TOKEN_SCOPE_DENIED", common.NewMessage("Unauthorized, insufficient privileges"))
+			}
+			return false
+		}
+		if declared && rule.kind == accessTokenRuleSession {
+			if abort {
+				setAccessTokenAuditParam(c, "failure_reason", "session_required")
+				abortWithWebMessage(c, http.StatusForbidden, "AUTH_SESSION_REQUIRED", common.NewMessage(accessTokenSessionRequiredMsg))
+			}
+			return false
+		}
+		if declared && rule.kind == accessTokenRuleScope && rule.scope == service.AccessTokenScopeManagedGroupRead {
+			return true
+		}
+		if abort {
+			setAccessTokenAuditParam(c, "failure_reason", "scope_denied")
+			if declared && rule.scope != "" {
+				setAccessTokenAuditParam(c, "required_scope", rule.scope)
+			}
+			abortWithWebMessage(c, http.StatusForbidden, "ACCESS_TOKEN_SCOPE_DENIED", common.NewMessage("Unauthorized, insufficient privileges"))
+		}
+		return false
+	}
+
 	code, reason := "", ""
 	var message *common.Message
 	switch {
@@ -299,7 +407,7 @@ func enforceAccessTokenRoute(c *gin.Context, lookup *accessTokenLookup, abort bo
 	case !declared:
 		common.SysError(common.LogText("access token route is not declared: %s", key))
 		code, reason, message = "ACCESS_TOKEN_ROUTE_UNDECLARED", "route_undeclared", common.NewMessage("Unauthorized, insufficient privileges")
-	case rule.kind == accessTokenRuleAny, service.AccessTokenScopeGranted(lookup.token.GetScopes(), rule.scope):
+	case rule.kind == accessTokenRuleAny, service.AccessTokenScopeGranted(scopes, rule.scope):
 		return true
 	default:
 		code, reason, message = "ACCESS_TOKEN_SCOPE_DENIED", "scope_denied", common.NewMessage("The access token lacks the required permission: {{scope}}", map[string]any{"scope": rule.scope})
@@ -622,8 +730,16 @@ func TokenAuth() func(c *gin.Context) {
 		userGroup := userCache.Group
 		tokenGroup := token.Group
 		if tokenGroup != "" {
-			// check common.UserUsableGroups[userGroup]
-			if _, ok := service.GetUserUsableGroups(userGroup)[tokenGroup]; !ok {
+			if setting.IsGroupDisabled(tokenGroup) {
+				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupDeprecated, map[string]any{"Group": tokenGroup}))
+				return
+			}
+			if setting.IsServiceGroupSnapshotActive() {
+				if userCache.Role != common.RoleRootUser && service.IsGroupExplicitlyDeniedForUser(userGroup, tokenGroup) {
+					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupForbidden, map[string]any{"Group": tokenGroup}))
+					return
+				}
+			} else if _, ok := service.GetUserUsableGroups(userGroup)[tokenGroup]; !ok {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupForbidden, map[string]any{"Group": tokenGroup}))
 				return
 			}
@@ -635,6 +751,9 @@ func TokenAuth() func(c *gin.Context) {
 				}
 			}
 			userGroup = tokenGroup
+		} else if setting.IsGroupDisabled(userGroup) {
+			abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupDeprecated, map[string]any{"Group": userGroup}))
+			return
 		}
 		common.SetContextKey(c, constant.ContextKeyUsingGroup, userGroup)
 
@@ -690,6 +809,9 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 	}
 	common.SetContextKey(c, constant.ContextKeyTokenGroup, token.Group)
 	common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, token.CrossGroupRetry)
+	common.SetContextKey(c, constant.ContextKeyDisablePayloadRetention, token.DisablePayloadRetention)
+	common.SetContextKey(c, constant.ContextKeyDataMaskingEnabled, token.DataMaskingEnabled)
+	common.SetContextKey(c, constant.ContextKeyDataMaskingMode, token.EffectiveDataMaskingMode())
 	if token.AutoGroups != "" {
 		autoGroups, err := token.GetAutoGroups()
 		if err != nil {

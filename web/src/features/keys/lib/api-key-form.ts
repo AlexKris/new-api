@@ -22,7 +22,20 @@ import { z } from 'zod'
 import { parseQuotaFromDollars, quotaUnitsToDollars } from '@/lib/format'
 
 import { DEFAULT_GROUP } from '../constants'
-import type { ApiKey, ApiKeyFormData } from '../types'
+import type { ApiKey, ApiKeyFormData, TokenDataMaskingMode } from '../types'
+
+export function resolveTokenDataMaskingMode(
+  apiKey: Pick<ApiKey, 'data_masking_mode' | 'data_masking_enabled'>
+): TokenDataMaskingMode {
+  if (
+    apiKey.data_masking_mode === 'inherit' ||
+    apiKey.data_masking_mode === 'enabled' ||
+    apiKey.data_masking_mode === 'exempt'
+  ) {
+    return apiKey.data_masking_mode
+  }
+  return apiKey.data_masking_enabled === true ? 'enabled' : 'inherit'
+}
 
 // ============================================================================
 // Form Schema
@@ -45,6 +58,8 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
       auto_groups_mode: z.enum(['inherit', 'custom']),
       auto_groups: z.array(z.string()),
       cross_group_retry: z.boolean().optional(),
+      retain_payload: z.boolean(),
+      data_masking_mode: z.enum(['inherit', 'enabled', 'exempt']),
       tokenCount: z.number().min(1).optional(),
     })
     .superRefine((data, ctx) => {
@@ -111,11 +126,13 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
   unlimited_quota: true,
   model_limits: [],
   allow_ips: '',
-  allow_user_quota_query: true,
+  allow_user_quota_query: false,
   group: DEFAULT_GROUP,
   auto_groups_mode: 'inherit',
   auto_groups: [],
   cross_group_retry: true,
+  retain_payload: true,
+  data_masking_mode: 'inherit',
   tokenCount: 1,
 }
 
@@ -139,9 +156,11 @@ export function getApiKeyFormDefaultValues(
  * Transform form data to API payload
  */
 export function transformFormDataToPayload(
-  data: ApiKeyFormValues
+  data: ApiKeyFormValues,
+  includeRetentionPolicy = false,
+  includeDataMaskingPolicy = includeRetentionPolicy
 ): ApiKeyFormData {
-  return {
+  const payload: ApiKeyFormData = {
     name: data.name,
     remain_quota: data.unlimited_quota
       ? 0
@@ -161,6 +180,14 @@ export function transformFormDataToPayload(
         : [],
     cross_group_retry: data.group === 'auto' ? !!data.cross_group_retry : false,
   }
+  if (includeRetentionPolicy) {
+    payload.disable_payload_retention = !data.retain_payload
+  }
+  if (includeDataMaskingPolicy) {
+    payload.data_masking_mode = data.data_masking_mode
+    payload.data_masking_enabled = data.data_masking_mode === 'enabled'
+  }
+  return payload
 }
 
 /**
@@ -195,6 +222,8 @@ export function transformApiKeyToFormDefaults(
     auto_groups_mode: autoGroupsMode,
     auto_groups: autoGroups,
     cross_group_retry: !!apiKey.cross_group_retry,
+    retain_payload: apiKey.disable_payload_retention !== true,
+    data_masking_mode: resolveTokenDataMaskingMode(apiKey),
     tokenCount: 1,
   }
 }

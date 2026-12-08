@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -39,7 +40,7 @@ func setupAccessTokenAudit(t *testing.T) (*model.User, string) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, i18n.Init())
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Log{}, &model.AuditLog{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.UserAccessToken{}, &model.Option{},
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Log{}, &model.AuditLog{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.UserAccessToken{}, &model.GroupManagerScope{}, &model.Option{},
 		&model.AuthFlow{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.UserOAuthBinding{}))
 	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
@@ -1256,3 +1257,253 @@ CREATE TABLE IF NOT EXISTS logs (
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(toDateTime(created_at))
 ORDER BY (created_at, request_id)`
+
+func TestGroupManagerPATScopeIsolationPauseRevokeReupgradeAndAdminMatrix(t *testing.T) {
+	adminUser, _ := setupAccessTokenAudit(t)
+	db := model.DB
+	require.NoError(t, db.AutoMigrate(&model.QuotaData{}, &model.Token{}, &model.SystemTask{}))
+	prevRatios := setting.UserUsableGroups2JSONString()
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"g1":"Group 1","g2":"Group 2"}`))
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(prevRatios))
+		common.SetManagedGroupPATEnabled(true)
+	})
+
+	createUser := func(username string, role int) *model.User {
+		hash, err := common.HashAccountPassword("init-pass-123")
+		require.NoError(t, err)
+		u := &model.User{
+			Username: username, Password: hash, Role: role,
+			Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "aff-" + username,
+		}
+		require.NoError(t, db.Create(u).Error)
+		return u
+	}
+	mgrA := createUser("gm-a", common.RoleCommonUser)
+	mgrB := createUser("gm-b", common.RoleCommonUser)
+	mgrC := createUser("gm-c", common.RoleCommonUser)
+	normalUser := createUser("normal-u", common.RoleCommonUser)
+	rootUser := createUser("root-u", common.RoleRootUser)
+	for _, uid := range []int{mgrA.Id, mgrB.Id, mgrC.Id} {
+		require.NoError(t, db.Create(&model.GroupManagerScope{UserId: uid, GroupName: "g1"}).Error)
+	}
+	tok := model.Token{UserId: normalUser.Id, Name: "dept-key", Key: "dept-key-1", Status: common.TokenStatusEnabled, RemainQuota: 500}
+	require.NoError(t, db.Create(&tok).Error)
+	require.NoError(t, db.Create(&model.QuotaData{
+		CreatedAt: 1200, UseGroup: "g1", TokenID: tok.Id, ModelName: "gpt-4o", Count: 2, TokenUsed: 20, Quota: 200,
+	}).Error)
+	require.NoError(t, db.Create(&model.Log{
+		CreatedAt: 1200, Type: model.LogTypeConsume, TokenId: tok.Id, TokenName: tok.Name,
+		ModelName: "gpt-4o", Group: "g1", PromptTokens: 15, CompletionTokens: 5, Quota: 200, RequestId: "gm-pat-log-1",
+	}).Error)
+
+	// 1. Scope catalog isolation & DB error fail-closed (500).
+	mgrCat, err := service.AccessTokenCatalog(mgrA.Id, common.RoleCommonUser)
+	require.NoError(t, err)
+	require.Len(t, mgrCat, 1)
+	require.Len(t, mgrCat[0].Resources, 1)
+	assert.Equal(t, "managed_group", mgrCat[0].Resources[0].Resource)
+
+	for _, tc := range []struct {
+		name string
+		uid  int
+		role int
+	}{
+		{"normal user", normalUser.Id, common.RoleCommonUser},
+		{"admin user", adminUser.Id, common.RoleAdminUser},
+		{"root user", rootUser.Id, common.RoleRootUser},
+	} {
+		_, err := service.NormalizeAccessTokenScopes(tc.uid, tc.role, []string{"managed_group:read"})
+		assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden, tc.name)
+	}
+	// Group manager cannot grant ordinary scopes or mixed scopes.
+	_, err = service.NormalizeAccessTokenScopes(mgrA.Id, common.RoleCommonUser, []string{"managed_group:read", "usage:read"})
+	assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden)
+
+	// DB error on group_manager_scopes -> fail closed error (never falls back to ordinary catalog).
+	cbName := "test:fail_gm_scope_catalog"
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(cbName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "group_manager_scopes" {
+			_ = tx.AddError(errors.New("injected group_manager_scopes error"))
+		}
+	}))
+	_, catErr := service.AccessTokenCatalog(mgrA.Id, common.RoleCommonUser)
+	require.Error(t, catErr)
+	require.NoError(t, db.Callback().Query().Remove(cbName))
+
+	// 2. Build router covering managed-group endpoints, audit/self, verify/methods (any-rule), and user/self.
+	r := newAccessTokenTestRouter()
+	r.GET("/api/data/managed-groups/token-usage", middleware.AccessTokenAudit(), middleware.UserAuth(), GetManagedGroupTokenUsage)
+	r.GET("/api/log/managed-groups", middleware.AccessTokenAudit(), middleware.UserAuth(), GetManagedGroupLogs)
+	r.GET("/api/audit/self", middleware.AccessTokenAudit(), middleware.UserAuth(), GetAuditLogs)
+
+	issuePAT := func(uid int, scopes ...string) string {
+		raw, _ := createScopedAccessToken(t, uid, 0, scopes...)
+		return raw
+	}
+	patA := issuePAT(mgrA.Id, "managed_group:read")
+	patB := issuePAT(mgrB.Id, "managed_group:read")
+	patC := issuePAT(mgrC.Id, "managed_group:read")
+	mixedPAT := issuePAT(mgrA.Id, "managed_group:read", "usage:read")
+	legacyVal := "legacy-gm-opaque-token"
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", mgrA.Id).Update("access_token", &legacyVal).Error)
+	_, mgrASessJWT := createAccessTokenTestSession(t, mgrA.Id, "sid-mgr-a")
+
+	// Valid strict ["managed_group:read"] PAT works on BOTH managed-group endpoints (omitting token_states)
+	// and is denied 403 on ALL other routes including accessTokenRuleAny (/api/verify/methods) and /api/audit/self.
+	usageRec := auditRequest(r, http.MethodGet, "/api/data/managed-groups/token-usage?start_timestamp=1000&end_timestamp=2000", patA)
+	require.Equal(t, http.StatusOK, usageRec.Code, usageRec.Body.String())
+	assert.NotContains(t, usageRec.Body.String(), `"token_states"`, "PAT must not receive token_states")
+	browserUsageRec := auditRequest(r, http.MethodGet, "/api/data/managed-groups/token-usage?start_timestamp=1000&end_timestamp=2000", mgrASessJWT)
+	require.Equal(t, http.StatusOK, browserUsageRec.Code)
+	assert.Contains(t, browserUsageRec.Body.String(), `"token_states"`, "browser session retains token_states")
+
+	logRec := auditRequest(r, http.MethodGet, "/api/log/managed-groups?start_timestamp=1000&end_timestamp=2000", patA)
+	require.Equal(t, http.StatusOK, logRec.Code, logRec.Body.String())
+	assert.Contains(t, logRec.Body.String(), "gm-pat-log-1")
+
+	for _, forbiddenPath := range []string{"/api/verify/methods", "/api/audit/self", "/api/user/self"} {
+		rec := auditRequest(r, http.MethodGet, forbiddenPath, patA)
+		assert.Equal(t, http.StatusForbidden, rec.Code, forbiddenPath)
+		assert.Contains(t, rec.Body.String(), "ACCESS_TOKEN_SCOPE_DENIED", forbiddenPath)
+	}
+	// Group manager browser session CAN access /api/audit/self.
+	selfAuditRec := auditRequest(r, http.MethodGet, "/api/audit/self", mgrASessJWT)
+	assert.Equal(t, http.StatusOK, selfAuditRec.Code)
+
+	// Mixed-scope PAT & legacy opaque token for group manager are rejected 403 on ALL routes.
+	assert.Equal(t, http.StatusForbidden, auditRequest(r, http.MethodGet, "/api/data/managed-groups/token-usage?start_timestamp=1000&end_timestamp=2000", mixedPAT).Code)
+	assert.Equal(t, http.StatusForbidden, auditRequest(r, http.MethodGet, "/api/verify/methods", mixedPAT).Code)
+	assert.Equal(t, http.StatusForbidden, auditRequest(r, http.MethodGet, "/api/data/managed-groups/token-usage?start_timestamp=1000&end_timestamp=2000", legacyVal).Code)
+
+	// Startup cleanup purges legacy + mixed PAT while preserving valid ["managed_group:read"] PAT.
+	legacyCleaned, patCleaned, err := model.CleanupGroupManagerDisallowedTokens()
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, legacyCleaned)
+	assert.EqualValues(t, 1, patCleaned)
+	// Second run is idempotent (0 cleaned).
+	l2, p2, err := model.CleanupGroupManagerDisallowedTokens()
+	require.NoError(t, err)
+	assert.Zero(t, l2)
+	assert.Zero(t, p2)
+	assert.Equal(t, http.StatusOK, auditRequest(r, http.MethodGet, "/api/log/managed-groups?start_timestamp=1000&end_timestamp=2000", patA).Code)
+
+	// 3. Appendix §2.3: Pause -> Revoke During Pause -> Forward Re-Upgrade Drill.
+	common.SetManagedGroupPATEnabled(false)
+	for _, pat := range []string{patA, patB, patC} {
+		rec := auditRequest(r, http.MethodGet, "/api/log/managed-groups?start_timestamp=1000&end_timestamp=2000", pat)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		assert.Contains(t, rec.Body.String(), "FEATURE_DISABLED")
+	}
+	// New issuance blocked while paused.
+	_, err = service.NormalizeAccessTokenScopes(mgrC.Id, common.RoleCommonUser, []string{"managed_group:read"})
+	assert.ErrorIs(t, err, service.ErrManagedGroupPATDisabled)
+
+	// While paused:
+	// - User A: pure-addition managed group change (["g1"] -> ["g1", "g2"]) -> hard-deletes PAT + bumps auth_version!
+	resA, err := model.ReplaceGroupManagerScopes(mgrA.Id, []string{"g1", "g2"})
+	require.NoError(t, err)
+	assert.True(t, resA.Changed)
+	assert.EqualValues(t, 1, resA.RevokedAccessTokens)
+
+	// - User B: Admin password reset (D4-A) -> hard-deletes PAT + bumps auth_version!
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		uB := *mgrB
+		uB.Password = "new-admin-reset-pass-456"
+		revoked, editErr := uB.EditWithTxAndRevoke(tx, true)
+		require.NoError(t, editErr)
+		assert.EqualValues(t, 1, revoked)
+		return nil
+	}))
+	require.NoError(t, model.PublishUserAuthCache(mgrB.Id))
+
+	// - User C: Equivalent no-op (same managed group ["g1"]) -> PAT preserved!
+	resC, err := model.ReplaceGroupManagerScopes(mgrC.Id, []string{"g1"})
+	require.NoError(t, err)
+	assert.False(t, resC.Changed)
+
+	// Forward re-upgrade: re-enable MANAGED_GROUP_PAT_ENABLED=true.
+	common.SetManagedGroupPATEnabled(true)
+	assert.Equal(t, http.StatusUnauthorized, auditRequest(r, http.MethodGet, "/api/log/managed-groups?start_timestamp=1000&end_timestamp=2000", patA).Code, "User A revoked PAT must stay permanently 401")
+	assert.Equal(t, http.StatusUnauthorized, auditRequest(r, http.MethodGet, "/api/log/managed-groups?start_timestamp=1000&end_timestamp=2000", patB).Code, "User B password-reset revoked PAT must stay permanently 401")
+	assert.Equal(t, http.StatusOK, auditRequest(r, http.MethodGet, "/api/log/managed-groups?start_timestamp=1000&end_timestamp=2000", patC).Code, "User C unchanged PAT resumes 200")
+
+	// 4. Appendix §3.2 & §3.3: Admin Permission Matrix Effective Change vs No-Op + TOCTOU Orders A & B.
+	adminPAT := issuePAT(adminUser.Id, "profile:read")
+	var beforeAdmin model.User
+	require.NoError(t, db.First(&beforeAdmin, adminUser.Id).Error)
+	currentPerms := authz.Capabilities(adminUser.Id, common.RoleAdminUser)
+
+	// 4a. Resubmit identical effective permission matrix -> NO revocation, auth_version unchanged.
+	noopBody, _ := common.Marshal(map[string]any{
+		"id": adminUser.Id, "username": adminUser.Username, "role": adminUser.Role,
+		"group": adminUser.Group, "admin_permissions": currentPerms,
+	})
+	rootIdentity, _ := createAccessTokenTestSession(t, rootUser.Id, "sid-root-admin-matrix")
+	updateAdmin := func(body []byte) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/user/", strings.NewReader(string(body)))
+		ctx.Set("id", rootUser.Id)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Set("username", rootUser.Username)
+		ctx.Set("session_id", rootIdentity.SessionID)
+		ctx.Set("auth_version", rootIdentity.UserAuthVersion)
+		ctx.Set("session_version", rootIdentity.SessionVersion)
+		proofCtx, _ := common.Marshal(service.AdminUserContext{UserID: adminUser.Id})
+		proof := issueSecurityEnrollmentProof(t, rootIdentity, service.VerificationOperation{
+			Scope:   service.VerificationScopeAdminUserUpdate,
+			Context: proofCtx,
+		}, "password")
+		ctx.Request.Header.Set("X-Security-Proof", proof)
+		UpdateUser(ctx)
+		return rec
+	}
+	noopRec := updateAdmin(noopBody)
+	require.Equal(t, http.StatusOK, noopRec.Code, noopRec.Body.String())
+	var afterNoop model.User
+	require.NoError(t, db.First(&afterNoop, adminUser.Id).Error)
+	assert.Equal(t, beforeAdmin.AuthVersion, afterNoop.AuthVersion, "equivalent admin permission matrix must NOT bump auth_version")
+	assert.Equal(t, http.StatusOK, auditRequest(r, http.MethodGet, "/api/user/self", adminPAT).Code)
+
+	// 4b. Effective change (toggle audit:read): Order A (PAT created before change commits -> hard-deleted -> 401)
+	// and Order B (concurrent CreateUserAccessTokenChecked / UpdateUserAccessTokenChecked carrying old auth_version fails ErrAccessTokenAuthStale).
+	oldAuthVer := afterNoop.AuthVersion
+	toggledPerms := authz.PermissionsMap{}
+	for res, acts := range currentPerms {
+		cp := make(map[string]bool, len(acts))
+		for a, v := range acts {
+			cp[a] = v
+		}
+		toggledPerms[res] = cp
+	}
+	if toggledPerms[authz.ResourceAudit] == nil {
+		toggledPerms[authz.ResourceAudit] = map[string]bool{}
+	}
+	toggledPerms[authz.ResourceAudit][authz.ActionRead] = !toggledPerms[authz.ResourceAudit][authz.ActionRead]
+	changeBody, _ := common.Marshal(map[string]any{
+		"id": adminUser.Id, "username": adminUser.Username, "role": adminUser.Role,
+		"group": adminUser.Group, "admin_permissions": toggledPerms,
+	})
+	changeRec := updateAdmin(changeBody)
+	require.Equal(t, http.StatusOK, changeRec.Code, changeRec.Body.String())
+
+	var afterChange model.User
+	require.NoError(t, db.First(&afterChange, adminUser.Id).Error)
+	assert.Equal(t, oldAuthVer+1, afterChange.AuthVersion)
+	assert.Equal(t, http.StatusUnauthorized, auditRequest(r, http.MethodGet, "/api/user/self", adminPAT).Code, "Order A: admin PAT must return 401 immediately after permission change")
+
+	// Order B: stale auth_version CreateUserAccessTokenChecked & UpdateUserAccessTokenChecked both fail with ErrAccessTokenAuthStale.
+	staleCreateTok := &model.UserAccessToken{Name: "stale-create", TokenHash: model.AccessTokenFingerprint("nap_stale_create"), TokenHint: "eate"}
+	errStaleCreate := model.CreateUserAccessTokenChecked(adminUser.Id, oldAuthVer, staleCreateTok, service.AccessTokenMaxPerUser, func(tx *gorm.DB, u *model.User) ([]string, error) {
+		return service.NormalizeAccessTokenScopesInTx(tx, u.Id, u.Role, []string{"profile:read"})
+	})
+	assert.ErrorIs(t, errStaleCreate, model.ErrAccessTokenAuthStale)
+	_, errStaleUpdate := model.UpdateUserAccessTokenChecked(adminUser.Id, oldAuthVer, 1, "stale-upd", func(tx *gorm.DB, u *model.User) ([]string, error) {
+		return service.NormalizeAccessTokenScopesInTx(tx, u.Id, u.Role, []string{"profile:read"})
+	})
+	assert.ErrorIs(t, errStaleUpdate, model.ErrAccessTokenAuthStale)
+	var remainingAdminPATs int64
+	require.NoError(t, db.Model(&model.UserAccessToken{}).Where("user_id = ?", adminUser.Id).Count(&remainingAdminPATs).Error)
+	assert.Zero(t, remainingAdminPATs)
+}

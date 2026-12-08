@@ -19,6 +19,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestResponsesToChatMissingUsageNeverBillsInputEstimate(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	for _, tc := range []struct {
+		name    string
+		body    string
+		handler func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+	}{
+		{name: "JSON", body: `{"id":"resp_1","model":"gpt-test","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}`, handler: OaiResponsesToChatHandler},
+		{name: "buffered stream", body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n", handler: OaiResponsesToChatBufferedStreamHandler},
+		{name: "stream", body: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n", handler: OaiResponsesToChatStreamHandler},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, recorder, resp, info := newResponsesChatTestContext(t, tc.body, true)
+			info.SetEstimatePromptTokens(18539097)
+			usage, apiErr := tc.handler(ctx, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Zero(t, usage.PromptTokens)
+			assert.Zero(t, usage.CompletionTokens)
+			assert.True(t, info.ResponsesUsageMissing)
+			assert.Contains(t, recorder.Body.String(), "hello")
+		})
+	}
+}
+
 func newResponsesChatTestContext(t *testing.T, body string, isStream bool) (*gin.Context, *httptest.ResponseRecorder, *http.Response, *relaycommon.RelayInfo) {
 	t.Helper()
 

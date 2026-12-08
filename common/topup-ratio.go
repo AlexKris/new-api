@@ -29,6 +29,26 @@ func UpdateTopupGroupRatioByJSONString(jsonStr string) error {
 	return json.Unmarshal([]byte(jsonStr), &topupGroupRatio)
 }
 
+func GetTopupGroupRatioCopy() map[string]float64 {
+	topupGroupRatioMutex.RLock()
+	defer topupGroupRatioMutex.RUnlock()
+	copied := make(map[string]float64, len(topupGroupRatio))
+	for k, v := range topupGroupRatio {
+		copied[k] = v
+	}
+	return copied
+}
+
+func ReplaceTopupGroupRatio(next map[string]float64) {
+	topupGroupRatioMutex.Lock()
+	defer topupGroupRatioMutex.Unlock()
+	copied := make(map[string]float64, len(next))
+	for k, v := range next {
+		copied[k] = v
+	}
+	topupGroupRatio = copied
+}
+
 func GetTopupGroupRatio(name string) float64 {
 	topupGroupRatioMutex.RLock()
 	defer topupGroupRatioMutex.RUnlock()

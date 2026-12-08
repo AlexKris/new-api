@@ -81,6 +81,26 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	)
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
+		usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+		origModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+		if origModel == "" {
+			origModel = c.Query("model")
+		}
+		decision, dmErr := service.ResolveAndLockDataMaskingDecision(c, origModel, usingGroup, c.Request.URL.Path)
+		if dmErr != nil {
+			c.JSON(dmErr.StatusCode, gin.H{"error": dmErr.ToOpenAIError()})
+			return
+		}
+		if decision != nil && decision.ProtectionRequired {
+			rejectErr := types.NewErrorWithStatusCode(
+				errors.New("realtime websocket is not supported under mandatory data masking"),
+				types.ErrorCode("DATA_MASKING_UNSUPPORTED_PROTOCOL"),
+				http.StatusUnprocessableEntity,
+				types.ErrOptionWithSkipRetry(),
+			)
+			c.JSON(rejectErr.StatusCode, gin.H{"error": rejectErr.ToOpenAIError()})
+			return
+		}
 		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
 		if err != nil {
@@ -93,7 +113,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	defer func() {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
-			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
+			if service.ShouldSuppressPlaintextLogs(c) {
+				logger.LogError(c, common.LogText("relay error: %s", service.SafeRelayErrorLogMetadata(newAPIError)))
+			} else {
+				logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
+			}
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
@@ -136,6 +160,27 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
 		return
 	}
+	if service.StartRelayCallArchive(c, relayInfo) != nil {
+		// Under global replace mode, never capture raw unmasked request bodies
+		// prior to PrepareRequestBilling; PrepareRequestBilling captures only
+		// verified masked bodies and suppresses bodies on rejection, exempt, or
+		// trusted_plaintext paths.
+		if model.CurrentRequestPolicy().DataMasking.Mode != operation_setting.DataMaskingModeReplace {
+			if bodyStorage, bodyErr := common.GetBodyStorage(c); bodyErr == nil {
+				if requestBody, bytesErr := bodyStorage.Bytes(); bytesErr == nil {
+					service.CaptureRelayCallRequest(c, requestBody)
+				} else {
+					logger.LogError(c, fmt.Sprintf("failed to read request body for relay call archive: %s", bytesErr.Error()))
+				}
+			} else {
+				logger.LogError(c, fmt.Sprintf("failed to get request body for relay call archive: %s", bodyErr.Error()))
+			}
+		}
+		defer func() {
+			service.RefreshRelayCallArchive(c, relayInfo)
+			service.FinishRelayCallArchive(c, newAPIError)
+		}()
+	}
 
 	defer func() {
 		recovered := recover()
@@ -152,11 +197,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}()
 
 	generalSettings := operation_setting.GetGeneralSetting()
-	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
+	dmDecision, _ := service.GetDataMaskingDecision(c)
+	deferClaudeKeepAlive := model.CurrentRequestPolicy().DataMasking.Mode == operation_setting.DataMaskingModeReplace &&
+		(dmDecision == nil || dmDecision.ProtectionRequired)
+	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled && !deferClaudeKeepAlive {
 		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
 		defer stopKeepAlive()
 	}
-
 	if newAPIError = relay.PrepareRequestBilling(c, relayInfo); newAPIError != nil {
 		return
 	}
@@ -186,7 +233,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 		service.AppendUsedChannel(c, channel.Id)
-		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
+		if relayInfo.RetryIndex > 0 {
+			if dmSyncErr := relay.SyncDataMaskingForAttempt(c, relayInfo); dmSyncErr != nil {
+				newAPIError = dmSyncErr
+				break
+			}
+		}
+		if billingErr := relay.SyncRequestBillingForAttempt(c, relayInfo); billingErr != nil {
 			newAPIError = billingErr
 			break
 		}
@@ -350,6 +403,19 @@ func RelayMidjourney(c *gin.Context) {
 		})
 		return
 	}
+	if dmDecision, dmErr := service.ResolveAndLockDataMaskingDecision(c, relayInfo.OriginModelName, relayInfo.UsingGroup, c.Request.URL.Path); dmErr != nil {
+		c.JSON(dmErr.StatusCode, gin.H{"error": dmErr.ToOpenAIError()})
+		return
+	} else if dmDecision != nil && dmDecision.ProtectionRequired {
+		rejectErr := types.NewErrorWithStatusCode(
+			errors.New("midjourney relay is not supported under mandatory data masking"),
+			types.ErrorCode("DATA_MASKING_UNSUPPORTED_PROTOCOL"),
+			http.StatusUnprocessableEntity,
+			types.ErrOptionWithSkipRetry(),
+		)
+		c.JSON(rejectErr.StatusCode, gin.H{"error": rejectErr.ToOpenAIError()})
+		return
+	}
 
 	var mjErr *taskdto.MidjourneyResponse
 	switch relayInfo.RelayMode {
@@ -379,7 +445,11 @@ func RelayMidjourney(c *gin.Context) {
 			"code":        mjErr.Code,
 		})
 		channelId := c.GetInt("channel_id")
-		logger.LogError(c, common.LogText("relay error (channel #%d, status code %d): %s", channelId, statusCode, fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result)))
+		if service.ShouldSuppressPlaintextLogs(c) {
+			logger.LogError(c, common.LogText("relay error (channel #%d, status code %d, code %d): (message suppressed by data masking)", channelId, statusCode, mjErr.Code))
+		} else {
+			logger.LogError(c, common.LogText("relay error (channel #%d, status code %d): %s", channelId, statusCode, fmt.Sprintf("%s %s", mjErr.Description, mjErr.Result)))
+		}
 	}
 }
 
@@ -528,6 +598,17 @@ func executeTaskSubmissionWith(
 		diagnostics.cancelled("before_attempt", 0)
 		return nil, service.TaskErrorWrapperLocal(requestErr, "request_cancelled", http.StatusRequestTimeout)
 	}
+	dmDecision, dmErr := service.ResolveAndLockDataMaskingDecision(c, relayInfo.OriginModelName, relayInfo.UsingGroup, c.Request.URL.Path)
+	if dmErr != nil {
+		return nil, service.TaskErrorWrapperLocal(dmErr.Err, string(dmErr.GetErrorCode()), dmErr.StatusCode)
+	}
+	if dmDecision != nil && dmDecision.ProtectionRequired {
+		return nil, service.TaskErrorWrapperLocal(
+			errors.New("task relay is not supported under mandatory data masking"),
+			"DATA_MASKING_UNSUPPORTED_PROTOCOL",
+			http.StatusUnprocessableEntity,
+		)
+	}
 
 	retryParam := &service.RetryParam{
 		Ctx:         c,
@@ -547,6 +628,10 @@ func executeTaskSubmissionWith(
 		var channel *model.Channel
 
 		if lockedCh, ok := relayInfo.LockedChannel.(*model.Channel); ok && lockedCh != nil {
+			if dmPreErr := service.VerifyPreSendDataMaskingInvariant(c, lockedCh.Id, nil, nil, nil); dmPreErr != nil {
+				taskErr = service.TaskErrorWrapperLocal(dmPreErr.Err, string(dmPreErr.GetErrorCode()), dmPreErr.StatusCode)
+				break
+			}
 			channel = lockedCh
 			policy.BeginAttempt(channel, relayInfo.UsingGroup)
 			if retryParam.GetRetry() > 0 {

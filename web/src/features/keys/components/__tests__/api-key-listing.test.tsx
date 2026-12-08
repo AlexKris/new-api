@@ -45,6 +45,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 import {
   DEFAULT_CURRENCY_CONFIG,
   useSystemConfigStore,
@@ -321,6 +323,9 @@ async function renderKeysPage(status = 1, overrides: Partial<ApiKey> = {}) {
     currentKey = { ...currentKey, status: update.status }
     return { data: { success: true, data: currentKey } }
   })
+  const patch = vi.spyOn(api, 'patch').mockResolvedValue({
+    data: { success: true, data: { matched: 1, updated: 1 } },
+  })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -346,7 +351,7 @@ async function renderKeysPage(status = 1, overrides: Partial<ApiKey> = {}) {
     </I18nextProvider>
   )
   await screen.findByText(currentKey.name)
-  return { post, put }
+  return { post, put, patch }
 }
 
 it('combines creation and last use while keeping expiry, models and IP restrictions separate', async () => {
@@ -405,7 +410,10 @@ it.each([
         status: nextStatus,
       })
     )
-    await screen.findByText(nextLabel)
+    // The toolbar status filter chip repeats the status label; skip it.
+    await screen.findByText(nextLabel, {
+      ignore: 'script, style, [data-slot="badge"]',
+    })
     expect(post).not.toHaveBeenCalled()
   }
 )
@@ -416,7 +424,11 @@ it('keeps expired status when the server refuses reactivation', async () => {
   await userEvent.click(screen.getByRole('button', { name: 'Enable' }))
   await screen.findByText('Token expired')
   expect(screen.getByText('Expired')).toBeInTheDocument()
-  expect(screen.queryByText('Enabled')).not.toBeInTheDocument()
+  expect(
+    screen.queryByText('Enabled', {
+      ignore: 'script, style, [data-slot="badge"]',
+    })
+  ).not.toBeInTheDocument()
   expect(post).not.toHaveBeenCalled()
 })
 
@@ -465,8 +477,12 @@ it('keeps full mobile information without group or quota section headings', asyn
     expect(screen.getByText(zh.translation['Created'])).toBeInTheDocument()
     expect(screen.getByText(zh.translation['Last Used'])).toBeInTheDocument()
     expect(screen.getByText(zh.translation['Expires'])).toBeInTheDocument()
+    // The toolbar group filter button carries the same label; ignore buttons.
     expect(
-      screen.queryByText(zh.translation['Group'], { exact: true })
+      screen.queryByText(zh.translation['Group'], {
+        exact: true,
+        ignore: 'script, style, button',
+      })
     ).not.toBeInTheDocument()
     expect(screen.getByText('default')).toBeInTheDocument()
     expect(screen.getByText('1x')).toBeInTheDocument()
@@ -524,4 +540,63 @@ it('keeps mobile quota readable and opens complete model and IP restrictions by 
   details = await screen.findByRole('dialog')
   expect(within(details).getByText('192.0.2.1')).toBeVisible()
   expect(within(details).getByText('2001:db8::1')).toBeVisible()
+})
+
+it('lets root batch-enable data masking on selected API keys while preserving existing key settings', async () => {
+  const originalAuth = useAuthStore.getState().auth
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
+    },
+  })
+  try {
+    const { put, patch } = await renderKeysPage(1, {
+      id: 77,
+      name: 'DemoUser',
+      group: 'team-alpha',
+      data_masking_enabled: false,
+      disable_payload_retention: true,
+    })
+    vi.mocked(api.get).mockImplementation(async (url) => {
+      if (url.startsWith('/api/token/')) {
+        return {
+          data: {
+            success: true,
+            data: {
+              items: [
+                {
+                  ...key,
+                  id: 77,
+                  name: 'DemoUser',
+                  group: 'team-alpha',
+                  data_masking_enabled: true,
+                  disable_payload_retention: true,
+                },
+              ],
+              total: 1,
+            },
+          },
+        }
+      }
+      return { data: { success: true, data: { default: { ratio: 1 } } } }
+    })
+
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('checkbox', { name: 'Select all' }))
+    await user.click(
+      await screen.findByRole('button', {
+        name: 'Enable data masking for selected keys',
+      })
+    )
+    await waitFor(() => expect(patch).toHaveBeenCalledTimes(1))
+    expect(put).not.toHaveBeenCalled()
+    expect(patch.mock.calls[0]?.[0]).toBe('/api/token/data_masking')
+    expect(patch.mock.calls[0]?.[1]).toEqual({
+      ids: [77],
+      mode: 'enabled',
+    })
+  } finally {
+    useAuthStore.setState({ auth: originalAuth })
+  }
 })

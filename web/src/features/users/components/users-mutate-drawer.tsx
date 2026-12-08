@@ -31,6 +31,7 @@ import {
   sideDrawerFormClassName,
   sideDrawerHeaderClassName,
 } from '@/components/drawer-layout'
+import { MultiSelect } from '@/components/multi-select'
 import { PermissionMatrix } from '@/components/permission-matrix'
 import { Button } from '@/components/ui/button'
 import { Combobox } from '@/components/ui/combobox'
@@ -86,6 +87,8 @@ import {
   getUser,
   getGroups,
   getPermissionCatalog,
+  getManagedGroups,
+  updateManagedGroups,
 } from '../api'
 import { BINDING_FIELDS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import {
@@ -145,11 +148,19 @@ export function UsersMutateDrawer({
   useEffect(() => {
     if (open && isUpdate && currentRow) {
       // For update, fetch fresh data
-      getUser(currentRow.id)
-        .then((result) => {
+      const canLoadManagedGroups =
+        currentUser?.role === ROLE.SUPER_ADMIN && currentRow.role === ROLE.USER
+      Promise.all([
+        getUser(currentRow.id),
+        canLoadManagedGroups ? getManagedGroups(currentRow.id) : null,
+      ])
+        .then(([result, managedGroupsResult]) => {
           if (result.success && result.data) {
             loadedPermissions.current = result.data.admin_permissions
-            form.reset(transformUserToFormDefaults(result.data))
+            form.reset({
+              ...transformUserToFormDefaults(result.data),
+              managed_groups: managedGroupsResult?.data?.groups ?? [],
+            })
           } else {
             handleServerError(result, t('Failed to load'))
           }
@@ -159,7 +170,7 @@ export function UsersMutateDrawer({
       // For create, reset to defaults
       form.reset(USER_FORM_DEFAULT_VALUES)
     }
-  }, [open, isUpdate, currentRow, form, t])
+  }, [open, isUpdate, currentRow, currentUser?.role, form, t])
 
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
@@ -169,6 +180,21 @@ export function UsersMutateDrawer({
   const selectedRole = form.watch('role')
   const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
+  const canEditManagedGroups =
+    isUpdate &&
+    currentUser?.role === ROLE.SUPER_ADMIN &&
+    currentRow?.role === ROLE.USER
+  const selectedManagedGroups = form.watch('managed_groups') ?? []
+  const activeGroups = new Set(groups)
+  const managedGroupOptions = [
+    ...groups.map((group) => ({ label: group, value: group })),
+    ...selectedManagedGroups
+      .filter((group) => !activeGroups.has(group))
+      .map((group) => ({
+        label: `${group} (${t('Inactive')})`,
+        value: group,
+      })),
+  ]
 
   const onSubmit = async (data: UserFormValues) => {
     if (!isUpdate || data.password) {
@@ -182,6 +208,7 @@ export function UsersMutateDrawer({
     }
 
     setIsSubmitting(true)
+    let userSaved = false
     try {
       const payload = transformFormDataToPayload(
         data,
@@ -238,6 +265,22 @@ export function UsersMutateDrawer({
         : await createUser(payload, proofToken)
 
       if (result.success) {
+        userSaved = true
+        if (canEditManagedGroups && currentRow) {
+          const managedGroupsResult = await updateManagedGroups(
+            currentRow.id,
+            data.managed_groups ?? []
+          )
+          if (!managedGroupsResult.success) {
+            handleServerError(
+              managedGroupsResult,
+              t('Failed to update managed groups')
+            )
+            onOpenChange(false)
+            triggerRefresh()
+            return
+          }
+        }
         toast.success(
           isUpdate
             ? t(SUCCESS_MESSAGES.USER_UPDATED)
@@ -249,6 +292,10 @@ export function UsersMutateDrawer({
         handleServerError(result, t(ERROR_MESSAGES.CREATE_FAILED))
       }
     } catch (error) {
+      if (userSaved) {
+        onOpenChange(false)
+        triggerRefresh()
+      }
       handleServerError(
         AuthOperationError.from(error),
         t(ERROR_MESSAGES.UNEXPECTED)
@@ -264,7 +311,10 @@ export function UsersMutateDrawer({
       const result = requireServerSuccess(await getUser(currentRow.id))
       if (result.success && result.data) {
         loadedPermissions.current = result.data.admin_permissions
-        form.reset(transformUserToFormDefaults(result.data))
+        form.reset({
+          ...transformUserToFormDefaults(result.data),
+          managed_groups: form.getValues('managed_groups'),
+        })
       }
       triggerRefresh()
     } catch (error) {
@@ -522,7 +572,14 @@ export function UsersMutateDrawer({
                         return (
                           <FormItem>
                             <PermissionMatrix
-                              resources={permissionCatalog.resources}
+                              resources={permissionCatalog.resources.map(
+                                (resource) => ({
+                                  ...resource,
+                                  actions: resource.actions.filter(
+                                    (option) => !option.root_only
+                                  ),
+                                })
+                              )}
                               value={selected}
                               onChange={field.onChange}
                             />
@@ -548,6 +605,40 @@ export function UsersMutateDrawer({
                     )}
                   </SideDrawerSection>
                 )}
+
+              {canEditManagedGroups && (
+                <SideDrawerSection>
+                  <h3 className='text-sm font-medium'>{t('Managed Groups')}</h3>
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'Assigned users can only view aggregated API key usage for these groups.'
+                    )}
+                  </p>
+                  <FormField
+                    control={form.control}
+                    name='managed_groups'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Groups')}</FormLabel>
+                        <FormControl>
+                          <MultiSelect
+                            options={managedGroupOptions}
+                            selected={field.value ?? []}
+                            onChange={field.onChange}
+                            placeholder={t('Select managed groups')}
+                          />
+                        </FormControl>
+                        <FormDescription>
+                          {t(
+                            'The user must not own any API keys before groups can be assigned.'
+                          )}
+                        </FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                </SideDrawerSection>
+              )}
 
               {/* Binding Information (Read-only) */}
               {isUpdate && (

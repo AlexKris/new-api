@@ -46,6 +46,18 @@ func GroupInUserUsableGroups(userGroup, groupName string) bool {
 	return ok
 }
 
+func IsGroupExplicitlyDeniedForUser(userGroup, groupName string) bool {
+	if userGroup == "" || groupName == "" {
+		return false
+	}
+	specialSettings, ok := ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.Get(userGroup)
+	if !ok {
+		return false
+	}
+	_, denied := specialSettings["-:"+groupName]
+	return denied
+}
+
 func IsUserSelectableGroup(userGroup, groupName string) bool {
 	if groupName == "" || groupName == "auto" {
 		return false
@@ -71,13 +83,19 @@ func GetUserAutoGroup(userGroup string) []string {
 }
 
 // FilterUserTokenAutoGroups applies current permissions before the current
-// per-token limit. It intentionally does not fall back to the global Auto list.
+// per-token limit. Explicit token auto_groups remain valid for internal
+// (user_selectable=false) groups as long as the group is enabled.
 func FilterUserTokenAutoGroups(userGroup string, groups []string) []string {
 	maxCount := setting.GetMaxTokenAutoGroups()
 	filtered := make([]string, 0, min(len(groups), maxCount))
 	seen := make(map[string]struct{})
+	managed := setting.IsServiceGroupSnapshotActive()
 	for _, group := range groups {
-		if !IsUserSelectableGroup(userGroup, group) {
+		if managed {
+			if group == "" || group == "auto" || setting.IsGroupDisabled(group) || !ratio_setting.ContainsGroupRatio(group) || IsGroupExplicitlyDeniedForUser(userGroup, group) {
+				continue
+			}
+		} else if !IsUserSelectableGroup(userGroup, group) {
 			continue
 		}
 		if _, ok := seen[group]; ok {

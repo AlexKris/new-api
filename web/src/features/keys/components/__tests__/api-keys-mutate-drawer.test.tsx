@@ -17,15 +17,27 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import type { ApiKey } from '../../types'
+
+// Advanced settings render a router link to the request policies; the drawer
+// is rendered here without a router, so stub the link out.
+vi.mock(
+  '@/features/system-settings/request-policies/related-policy-link',
+  () => ({
+    RelatedPolicyLink: () => null,
+  })
+)
 
 const { createInstance } = await import('i18next')
 const { I18nextProvider, initReactI18next } = await import('react-i18next')
 const { QueryClient, QueryClientProvider } =
   await import('@tanstack/react-query')
 const { api } = await import('@/lib/api')
+const { ROLE } = await import('@/lib/roles')
+const { useAuthStore } = await import('@/stores/auth-store')
 const { ApiKeysProvider } = await import('../api-keys-provider')
 const { ApiKeysMutateDrawer } = await import('../api-keys-mutate-drawer')
 
@@ -74,6 +86,18 @@ function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
             data: { groups: ['vip', 'default'], max_count: 3 },
           },
         }
+      case '/api/option/request_policy':
+        return {
+          data: {
+            success: true,
+            data: {
+              options: {
+                'data_masking_setting.mode': 'replace',
+                'data_masking_setting.all_tokens': 'true',
+              },
+            },
+          },
+        }
       default:
         throw new Error(`Unexpected GET ${url}`)
     }
@@ -86,7 +110,14 @@ function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
   }
 }
 
-async function renderCreateDrawer(): Promise<void> {
+async function renderCreateDrawer(rootUser = false): Promise<void> {
+  useAuthStore
+    .getState()
+    .auth.setUser(
+      rootUser
+        ? { id: 1, username: 'root', role: ROLE.SUPER_ADMIN }
+        : { id: 2, username: 'user', role: ROLE.USER }
+    )
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -199,6 +230,7 @@ afterEach(() => {
   apiClient.get = originalGet
   apiClient.post = originalPost
   localStorage.clear()
+  useAuthStore.getState().auth.reset()
   if (renderedDrawer) {
     renderedDrawer.queryClient.clear()
     renderedDrawer = null
@@ -206,6 +238,58 @@ afterEach(() => {
 })
 
 describe('API keys mutate drawer Auto group integration', () => {
+  test('shows the root-only retention control and confirms disabling it', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderCreateDrawer(true)
+
+    fireEvent.click(findButton('Advanced Settings', true))
+    const retentionSwitch = document.querySelector<HTMLElement>(
+      '[role="switch"][aria-label="Record full input and output"]'
+    )
+    expect(retentionSwitch).toBeTruthy()
+    expect(retentionSwitch?.getAttribute('aria-checked')).toBe('true')
+
+    fireEvent.click(retentionSwitch as HTMLElement)
+    expect(
+      document.body.textContent?.includes(
+        'Stop retaining full input and output?'
+      )
+    ).toBe(true)
+    expect(retentionSwitch?.getAttribute('aria-checked')).toBe('true')
+
+    fireEvent.click(findButton('Disable payload retention', true))
+    await waitFor(() => {
+      expect(retentionSwitch?.getAttribute('aria-checked')).toBe('false')
+      expect(findButton('Disable payload retention', false)).toBeNull()
+    })
+    changeInput(getControlByLabel('Name'), 'no-payload')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+
+    expect(createdPayloads[0]?.disable_payload_retention).toBe(true)
+  })
+
+  test('omits the retention control and API field for non-root users', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderCreateDrawer()
+
+    fireEvent.click(findButton('Advanced Settings', true))
+    expect(
+      document.querySelector(
+        '[role="switch"][aria-label="Record full input and output"]'
+      )
+    ).toBeNull()
+    changeInput(getControlByLabel('Name'), 'ordinary')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+
+    expect(
+      Object.hasOwn(createdPayloads[0] ?? {}, 'disable_payload_retention')
+    ).toBe(false)
+  })
+
   test('inherits the root Auto order and sends an empty override for every batch-created key', async () => {
     const createdPayloads: Array<Record<string, unknown>> = []
     installApiFixtures(createdPayloads)
@@ -404,8 +488,67 @@ describe('API key expiry across editing sessions', () => {
   )
 })
 
+describe('API keys mutate drawer data masking mode', () => {
+  test('root selects a tri-state mode, sees global effective hint, and create payload carries mode and compatible enabled flag', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderCreateDrawer(true)
+
+    fireEvent.click(findButton('Advanced Settings', true))
+    const maskingSelect = await screen.findByRole('combobox', {
+      name: 'Data masking',
+    })
+    expect(maskingSelect).toHaveTextContent('Inherit global policy')
+    expect(
+      await screen.findByText(
+        'Effective state: covered by the global "All API keys" data masking policy.'
+      )
+    ).toBeVisible()
+
+    const user = userEvent.setup()
+    await user.click(maskingSelect)
+    await user.click(
+      await screen.findByRole('option', { name: 'Exempt this key' })
+    )
+    expect(maskingSelect).toHaveTextContent('Exempt this key')
+    expect(
+      screen.getByText(
+        'Skips data masking for future requests from this key only. Historical masking dashboard records are not removed.'
+      )
+    ).toBeVisible()
+
+    changeInput(getControlByLabel('Name'), 'exempt-key')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(createdPayloads[0]?.data_masking_mode).toBe('exempt')
+    expect(createdPayloads[0]?.data_masking_enabled).toBe(false)
+  })
+
+  test('non-root users get no data masking control and the payload omits mode and enabled fields', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads)
+    await renderCreateDrawer()
+
+    fireEvent.click(findButton('Advanced Settings', true))
+    expect(
+      screen.queryByRole('combobox', {
+        name: 'Data masking',
+      })
+    ).toBeNull()
+    changeInput(getControlByLabel('Name'), 'plain')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(
+      Object.hasOwn(createdPayloads[0] ?? {}, 'data_masking_enabled')
+    ).toBe(false)
+    expect(Object.hasOwn(createdPayloads[0] ?? {}, 'data_masking_mode')).toBe(
+      false
+    )
+  })
+})
+
 describe('API keys mutate drawer user quota query switch', () => {
-  test('sends false for a new key after the switch, which starts on, is turned off', async () => {
+  test('sends true for a new key after the switch, which starts off, is turned on', async () => {
     const createdPayloads: Array<Record<string, unknown>> = []
     installApiFixtures(createdPayloads)
     await renderCreateDrawer()
@@ -414,13 +557,13 @@ describe('API keys mutate drawer user quota query switch', () => {
     const quotaQuerySwitch = await screen.findByRole('switch', {
       name: 'Allow querying user quota',
     })
-    expect(quotaQuerySwitch).toBeChecked()
-    fireEvent.click(quotaQuerySwitch)
     expect(quotaQuerySwitch).not.toBeChecked()
+    fireEvent.click(quotaQuerySwitch)
+    expect(quotaQuerySwitch).toBeChecked()
 
-    changeInput(getControlByLabel('Name'), 'no-user-quota')
+    changeInput(getControlByLabel('Name'), 'user-quota')
     fireEvent.click(findButton('Save changes', true))
     await waitFor(() => expect(createdPayloads).toHaveLength(1))
-    expect(createdPayloads[0]?.allow_user_quota_query).toBe(false)
+    expect(createdPayloads[0]?.allow_user_quota_query).toBe(true)
   })
 })

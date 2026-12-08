@@ -29,7 +29,7 @@ func GetTaskPluginUsage(key string) ([]TaskPluginChannelRef, int64, error) {
 	}
 	refs := make([]TaskPluginChannelRef, 0)
 	for _, channel := range channels {
-		if channel.GetSetting().BindsTaskPlugin(key) {
+		if setting, parseErr := channel.ParseSetting(); parseErr == nil && setting.BindsTaskPlugin(key) {
 			refs = append(refs, TaskPluginChannelRef{Id: channel.Id, Name: channel.Name, Type: channel.Type})
 		}
 	}
@@ -46,7 +46,10 @@ func UnbindTaskPlugin(channelID int, key string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	setting := channel.GetSetting()
+	setting, parseErr := channel.ParseSetting()
+	if parseErr != nil {
+		return false, parseErr
+	}
 	if !setting.BindsTaskPlugin(key) {
 		return false, nil
 	}

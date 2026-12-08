@@ -272,6 +272,34 @@ func TestOaiResponsesHandlerCountsOutputCallsNotDeclarations(t *testing.T) {
 	assert.NotContains(t, info.ResponsesUsageInfo.BuiltInTools, "unpriced_fn")
 }
 
+func TestOaiResponsesHandlerPreservesReasoningUsage(t *testing.T) {
+	body, err := common.Marshal(dto.OpenAIResponsesResponse{
+		Usage: &dto.Usage{
+			InputTokens:  10,
+			OutputTokens: 4,
+			TotalTokens:  14,
+			OutputTokensDetails: &dto.OutputTokenDetails{
+				ReasoningTokens: 3,
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(bytes.NewReader(body)),
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+	}
+
+	usage, apiErr := OaiResponsesHandler(c, &relaycommon.RelayInfo{}, resp)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 3, usage.CompletionTokenDetails.ReasoningTokens)
+}
+
 func TestOaiResponsesHandlerDeclaredToolsWithoutOutputCountZero(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -457,6 +485,57 @@ func TestOaiResponsesStreamHandlerCountsImageOutputOnIncomplete(t *testing.T) {
 	)
 
 	assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
+}
+
+func TestOaiResponsesStreamHandlerBillsOnlyReportedUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	for _, tc := range []struct {
+		name       string
+		terminal   string
+		prompt     int
+		completion int
+		cached     int
+		missing    bool
+	}{
+		{name: "EOF without usage", missing: true},
+		{name: "completed without usage", terminal: `{"type":"response.completed","response":{"status":"completed"}}`, missing: true},
+		{name: "failed without usage", terminal: `{"type":"response.failed","response":{"status":"failed"}}`, missing: true},
+		{name: "explicit zero usage", terminal: `{"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`},
+		{name: "reported zero input", terminal: `{"type":"response.completed","response":{"usage":{"input_tokens":0,"output_tokens":20,"total_tokens":20}}}`, completion: 20},
+		{name: "reported zero output", terminal: `{"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":0,"total_tokens":1000,"input_tokens_details":{"cached_tokens":900}}}}`, prompt: 1000, cached: 900},
+		{name: "completed usage", terminal: `{"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":20,"total_tokens":1020,"input_tokens_details":{"cached_tokens":900}}}}`, prompt: 1000, completion: 20, cached: 900},
+		{name: "incomplete usage", terminal: `{"type":"response.incomplete","response":{"usage":{"input_tokens":1000,"output_tokens":20,"total_tokens":1020,"input_tokens_details":{"cached_tokens":900}}}}`, prompt: 1000, completion: 20, cached: 900},
+		{name: "cancelled usage", terminal: `{"type":"response.cancelled","response":{"usage":{"input_tokens":1000,"output_tokens":20,"total_tokens":1020,"input_tokens_details":{"cached_tokens":900}}}}`, prompt: 1000, completion: 20, cached: 900},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{
+				OriginModelName: "gpt-6-astra", DisablePing: true,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-6-astra"},
+			}
+			info.SetEstimatePromptTokens(18539097)
+			body := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello world\"}\n\n"
+			if tc.terminal != "" {
+				body += "data: " + tc.terminal + "\n\n"
+			}
+			usage, apiErr := OaiResponsesStreamHandler(c, info, &http.Response{
+				StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)),
+				Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+			})
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, tc.prompt, usage.PromptTokens)
+			assert.Equal(t, tc.completion, usage.CompletionTokens)
+			assert.Equal(t, tc.cached, usage.PromptTokensDetails.CachedTokens)
+			assert.Equal(t, tc.missing, info.ResponsesUsageMissing)
+			assert.Contains(t, w.Body.String(), "hello world", "billing must not suppress streamed content")
+		})
+	}
 }
 
 func TestOaiResponsesStreamHandlerDoesNotCountPartialImageEvent(t *testing.T) {

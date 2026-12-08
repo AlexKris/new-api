@@ -71,7 +71,8 @@ function UsageLogsContent() {
     affinityDialogOpen,
     setAffinityDialogOpen,
   } = useUsageLogsContext()
-  const { canManageScope, viewScope, setViewScope } = useLogsViewScope()
+  const { canManageScope, isManagedView, viewScope, setViewScope } =
+    useLogsViewScope()
   const tabNavGroups = useMemo<NavGroup[]>(
     () => [
       {
@@ -126,7 +127,7 @@ function UsageLogsContent() {
     <>
       <SectionPageLayout fixedContent>
         <SectionPageLayout.Title>
-          {t(pageMeta.titleKey)}
+          {t(isManagedView ? 'Managed group usage logs' : pageMeta.titleKey)}
         </SectionPageLayout.Title>
         <SectionPageLayout.Actions>
           {canManageScope && (
@@ -158,29 +159,33 @@ function UsageLogsContent() {
         </SectionPageLayout.Content>
       </SectionPageLayout>
 
-      <UserInfoDialog
-        userId={selectedUserId}
-        open={userInfoDialogOpen}
-        onOpenChange={setUserInfoDialogOpen}
-      />
+      {!isManagedView && (
+        <>
+          <UserInfoDialog
+            userId={selectedUserId}
+            open={userInfoDialogOpen}
+            onOpenChange={setUserInfoDialogOpen}
+          />
 
-      <CacheStatsDialog
-        open={affinityDialogOpen}
-        onOpenChange={setAffinityDialogOpen}
-        target={
-          affinityTarget
-            ? {
-                rule_name: affinityTarget.rule_name || '',
-                using_group:
-                  affinityTarget.using_group ||
-                  affinityTarget.selected_group ||
-                  '',
-                key_hint: affinityTarget.key_hint || '',
-                key_fp: affinityTarget.key_fp || '',
-              }
-            : null
-        }
-      />
+          <CacheStatsDialog
+            open={affinityDialogOpen}
+            onOpenChange={setAffinityDialogOpen}
+            target={
+              affinityTarget
+                ? {
+                    rule_name: affinityTarget.rule_name || '',
+                    using_group:
+                      affinityTarget.using_group ||
+                      affinityTarget.selected_group ||
+                      '',
+                    key_hint: affinityTarget.key_hint || '',
+                    key_fp: affinityTarget.key_fp || '',
+                  }
+                : null
+            }
+          />
+        </>
+      )}
     </>
   )
 }

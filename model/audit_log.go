@@ -177,12 +177,27 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 		query = query.Where("success = ?", *filter.Success)
 	}
 	var total int64
-	if err := query.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
 	logs := make([]*AuditLog, 0)
-	if err := query.Order("created_at DESC").Order("event_id DESC").Offset(start).Limit(limit).Find(&logs).Error; err != nil {
-		return nil, 0, err
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		// Deduplicate by stable event_id on read as defense-in-depth alongside
+		// insert_deduplication_token so an unknown/delayed ClickHouse insert
+		// retry never exposes duplicate audit events to queries.
+		if err := query.Session(&gorm.Session{}).Select("count(DISTINCT event_id)").Scan(&total).Error; err != nil {
+			return nil, 0, err
+		}
+		if err := query.Session(&gorm.Session{}).
+			Order("created_at DESC, event_id DESC LIMIT 1 BY event_id").
+			Offset(start).Limit(limit).
+			Find(&logs).Error; err != nil {
+			return nil, 0, err
+		}
+	} else {
+		if err := query.Count(&total).Error; err != nil {
+			return nil, 0, err
+		}
+		if err := query.Order("created_at DESC").Order("event_id DESC").Offset(start).Limit(limit).Find(&logs).Error; err != nil {
+			return nil, 0, err
+		}
 	}
 	visibility := logOtherVisibilityUser
 	if !filter.SelfView && viewerRole >= common.RoleRootUser {
@@ -244,6 +259,172 @@ func GetUserAccessTokenStatus(userId int) (*UserAccessTokenStatus, error) {
 	status.LastUsedAt = &latest.CreatedAt
 	status.LastUsedIp = latest.Ip
 	return status, nil
+}
+
+// SecurityAuditContext carries non-secret request actor metadata for
+// synchronous security audit writes on privileged policy mutations.
+type SecurityAuditContext struct {
+	ActorUserId int
+	ActorRole   int
+	AuthMethod  string
+	Ip          string
+	UserAgent   string
+	Method      string
+	Route       string
+	RequestId   string
+}
+
+type SecurityAuditEntry struct {
+	Category     string
+	Action       string
+	EntityType   string
+	EntityId     int
+	TargetUserId int
+	ActorUserId  int
+	ActorRole    int
+	FromMode     string
+	ToMode       string
+	AuthMethod   string
+	Ip           string
+	UserAgent    string
+	Method       string
+	Route        string
+	RequestId    string
+	Payload      string
+}
+
+func truncateAuditField(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
+func BuildSecurityAuditContext(c *gin.Context) SecurityAuditContext {
+	ctx := SecurityAuditContext{
+		AuthMethod: "session",
+	}
+	if c == nil {
+		return ctx
+	}
+	ctx.ActorUserId = c.GetInt("id")
+	ctx.ActorRole = c.GetInt("role")
+	if c.GetBool("use_access_token") {
+		ctx.AuthMethod = "access_token"
+	}
+	ctx.Ip = truncateAuditField(c.ClientIP(), 64)
+	if c.Request != nil {
+		ctx.UserAgent = truncateAuditField(c.Request.UserAgent(), 255)
+		ctx.Method = truncateAuditField(c.Request.Method, 16)
+		route := c.FullPath()
+		if route == "" && c.Request.URL != nil {
+			route = c.Request.URL.Path
+		}
+		ctx.Route = truncateAuditField(route, 255)
+	}
+	ctx.RequestId = truncateAuditField(c.GetString(common.RequestIdKey), 64)
+	return ctx
+}
+
+// RecordSecurityAuditSync synchronously records a plaintext-free security audit
+// log entry. When LOG_DB shares the primary DB, the write executes inside tx
+// atomically; when LOG_DB is a separate store (e.g. ClickHouse), the write
+// executes synchronously before tx commits so audit write failure rolls back
+// the privileged mutation.
+func RecordSecurityAuditSync(tx *gorm.DB, entry SecurityAuditEntry) error {
+	targetDB := LOG_DB
+	if targetDB == nil {
+		targetDB = DB
+	}
+	if targetDB == nil {
+		return errors.New("audit log database unavailable")
+	}
+	category := entry.Category
+	if category == "" {
+		category = AuditCategorySecurity
+	}
+	now := common.GetTimestamp()
+	eventID := common.NewRequestId()
+	reqID := entry.RequestId
+	if reqID == "" {
+		reqID = eventID
+	}
+	username := ""
+	lookupDB := tx
+	if lookupDB == nil {
+		lookupDB = DB
+	}
+	if entry.ActorUserId > 0 && lookupDB != nil {
+		var u User
+		if err := lookupDB.Select("username").Where("id = ?", entry.ActorUserId).Take(&u).Error; err == nil {
+			username = u.Username
+		}
+	}
+	var params AuditFields
+	if entry.Payload != "" {
+		var parsed map[string]any
+		if err := common.Unmarshal([]byte(entry.Payload), &parsed); err == nil {
+			params = AuditFields(parsed)
+		}
+	}
+	if params == nil {
+		params = AuditFields{
+			"entity_type": entry.EntityType,
+			"entity_id":   entry.EntityId,
+			"from_mode":   entry.FromMode,
+			"to_mode":     entry.ToMode,
+		}
+		if entry.TargetUserId > 0 {
+			params["target_user_id"] = entry.TargetUserId
+		}
+	}
+	content := fmt.Sprintf("Updated %s %d (%s) from %s to %s", entry.EntityType, entry.EntityId, entry.Action, entry.FromMode, entry.ToMode)
+	audit := AuditLog{
+		EventId:    eventID,
+		UserId:     entry.ActorUserId,
+		Username:   truncateAuditField(username, 64),
+		ActorRole:  entry.ActorRole,
+		CreatedAt:  now,
+		Category:   truncateAuditField(category, 24),
+		Action:     truncateAuditField(entry.Action, 128),
+		AuthMethod: truncateAuditField(entry.AuthMethod, 24),
+		Ip:         truncateAuditField(entry.Ip, 64),
+		UserAgent:  truncateAuditField(entry.UserAgent, 255),
+		Method:     truncateAuditField(entry.Method, 16),
+		Route:      truncateAuditField(entry.Route, 255),
+		Status:     200,
+		Success:    true,
+		RequestId:  truncateAuditField(reqID, 64),
+		Content:    content,
+		Other: AuditOther{
+			Op: &AuditOperation{
+				Action: entry.Action,
+				Params: params,
+			},
+			AdminInfo: &AuditAdminInfo{
+				AdminID:       entry.ActorUserId,
+				AdminUsername: truncateAuditField(username, 64),
+				AdminRole:     entry.ActorRole,
+				AuthMethod:    truncateAuditField(entry.AuthMethod, 24),
+			},
+		},
+	}
+	if targetDB == DB && tx != nil {
+		return tx.Table("audit_logs").Create(&audit).Error
+	}
+	var row any = &audit
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		encoded, err := common.Marshal(audit.Other)
+		if err != nil {
+			return err
+		}
+		row = &struct {
+			AuditLog     `gorm:"embedded"`
+			EncodedOther string `gorm:"column:other;type:json"`
+		}{AuditLog: audit, EncodedOther: string(encoded)}
+	}
+	return targetDB.Table("audit_logs").Create(row).Error
 }
 
 // MigrateAuditLogs also supports independently configured ClickHouse log stores.

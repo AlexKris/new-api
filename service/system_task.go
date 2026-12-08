@@ -410,6 +410,10 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 	}
 
 	state.Remaining = 0
+	if err := model.DeleteOldDataMaskingStats(ctx, payload.TargetTimestamp); err != nil {
+		failSystemTask(task, runnerID, err)
+		return
+	}
 	state.Progress = 100
 	if state.Total < state.Processed {
 		state.Total = state.Processed

@@ -29,6 +29,81 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestPostTextConsumeQuotaMissingResponsesUsageRefundsAndAudits(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		expr  string
+		usage *dto.Usage
+		tool  bool
+	}{
+		{name: "nil usage"},
+		{name: "estimated usage cannot become upstream usage", usage: &dto.Usage{PromptTokens: 18539097, CompletionTokens: 91, TotalTokens: 18539188}},
+		{name: "tiered fallback cannot charge reservation", expr: "invalid expression", usage: &dto.Usage{}},
+		{name: "tiered minimum cannot charge missing usage", expr: `tier("minimum", max(p * 20 + c * 60, 1000000))`, usage: &dto.Usage{}},
+		{name: "verified tool fee survives without token usage", expr: `tier("minimum", 1000000)`, usage: &dto.Usage{}, tool: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			seedUser(t, 1, 9000)
+			seedToken(t, 1, 1, "missing-usage-test-key", 9000)
+			seedChannel(t, 1)
+			require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", 1).Update("used_quota", 1000).Error)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+			ctx.Set(common.RequestIdKey, "missing-usage-test")
+			info := &relaycommon.RelayInfo{
+				UserId: 1, TokenId: 1, TokenKey: "missing-usage-test-key",
+				OriginModelName: "gpt-6-astra", StartTime: time.Now(),
+				ChannelMeta:           &relaycommon.ChannelMeta{ChannelId: 1, UpstreamModelName: "gpt-6-astra"},
+				ResponsesUsageMissing: true, FinalPreConsumedQuota: 1000,
+				PriceData: hosttypes.PriceData{ModelRatio: 10, CompletionRatio: 3, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+			}
+			info.SetEstimatePromptTokens(18539097)
+			wantQuota := 0
+			if tc.tool {
+				operation_setting.SetToolPriceForTest("missing_usage_test_tool", 1)
+				t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("missing_usage_test_tool") })
+				info.CountBillableToolCall(dto.BuildInCallFunctionCall, "missing_usage_test_tool")
+				wantQuota = common.QuotaFromFloat(common.QuotaPerUnit / 1000)
+			}
+			if tc.expr != "" {
+				info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{
+					BillingMode: "tiered_expr", ExprString: tc.expr, GroupRatio: 1,
+					QuotaPerUnit: common.QuotaPerUnit, EstimatedQuotaAfterGroup: 1000,
+				}
+			}
+			session := &BillingSession{relayInfo: info, funding: &WalletFunding{userId: 1, consumed: 1000}, preConsumedQuota: 1000, tokenConsumed: 1000}
+			info.Billing = session
+			PostTextConsumeQuota(ctx, info, tc.usage, nil)
+			var user model.User
+			var token model.Token
+			var log model.Log
+			require.NoError(t, model.DB.First(&user, 1).Error)
+			require.NoError(t, model.DB.First(&token, 1).Error)
+			require.NoError(t, model.LOG_DB.Where("request_id = ?", "missing-usage-test").First(&log).Error)
+			assert.Equal(t, 10000-wantQuota, user.Quota)
+			assert.Equal(t, 10000-wantQuota, token.RemainQuota)
+			assert.Equal(t, wantQuota, token.UsedQuota)
+			assert.Equal(t, wantQuota, log.Quota)
+			assert.Zero(t, log.PromptTokens)
+			assert.Zero(t, log.CompletionTokens)
+			assert.Contains(t, log.Content, "pending review")
+			var other map[string]interface{}
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			admin := other["admin_info"].(map[string]interface{})
+			assert.Equal(t, "pending_review", admin["token_billing_status"])
+			assert.Equal(t, "upstream-usage-missing", admin["usage_billing_path"])
+			audit := other["usage_audit"].(map[string]interface{})
+			assert.Equal(t, float64(18539097), audit["local_prompt_tokens"])
+			assert.NotContains(t, audit, "upstream_prompt_tokens")
+			assert.False(t, session.NeedsRefund(), "reservation must be settled, not left pending")
+			require.NoError(t, session.Settle(wantQuota))
+			require.NoError(t, model.DB.First(&user, 1).Error)
+			assert.Equal(t, 10000-wantQuota, user.Quota, "settling twice must not refund twice")
+		})
+	}
+}
+
 // The configured DSNs must point at isolated test databases. Each dialect runs
 // the real reservation, settlement and log paths with the same billing cases.
 func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
@@ -747,6 +822,46 @@ func TestAppendUsageBillingPathForLogWritesAdminInfo(t *testing.T) {
 	adminInfo, ok = other.Snapshot()["admin_info"].(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, usageBillingPathLocal, adminInfo["usage_billing_path"])
+}
+
+func TestAppendUsageAuditForLog(t *testing.T) {
+	other := model.NewLogOther()
+	appendUsageAuditForLog(other, &dto.Usage{
+		PromptTokens:     100,
+		CompletionTokens: 20,
+		OutputTokensDetails: &dto.OutputTokenDetails{
+			ReasoningTokens: 7,
+		},
+	}, false, 90, 18, "partial")
+
+	usageAudit, ok := other.Snapshot()["usage_audit"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, 100, usageAudit["upstream_prompt_tokens"])
+	assert.Equal(t, 20, usageAudit["upstream_completion_tokens"])
+	assert.Equal(t, 7, usageAudit["upstream_reasoning_tokens"])
+	assert.Equal(t, 90, usageAudit["local_prompt_tokens"])
+	assert.Equal(t, 18, usageAudit["local_completion_tokens"])
+	assert.Equal(t, "partial", usageAudit["local_coverage"])
+}
+
+func TestAppendUsageAuditForLogDoesNotLabelLocalUsageAsUpstream(t *testing.T) {
+	other := model.NewLogOther()
+	appendUsageAuditForLog(other, &dto.Usage{
+		PromptTokens:     100,
+		CompletionTokens: 20,
+		OutputTokensDetails: &dto.OutputTokenDetails{
+			ReasoningTokens: 7,
+		},
+	}, true, 100, 20, "full")
+
+	usageAudit, ok := other.Snapshot()["usage_audit"].(map[string]interface{})
+	require.True(t, ok)
+	assert.NotContains(t, usageAudit, "upstream_prompt_tokens")
+	assert.NotContains(t, usageAudit, "upstream_completion_tokens")
+	assert.NotContains(t, usageAudit, "upstream_reasoning_tokens")
+	assert.Equal(t, 100, usageAudit["local_prompt_tokens"])
+	assert.Equal(t, 20, usageAudit["local_completion_tokens"])
+	assert.Equal(t, "full", usageAudit["local_coverage"])
 }
 
 func TestCacheWriteTokensTotal(t *testing.T) {

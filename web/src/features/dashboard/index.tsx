@@ -115,6 +115,12 @@ const LazyFlowCharts = lazy(() =>
   }))
 )
 
+const LazyManagedGroupUsage = lazy(() =>
+  import('./components/managed-groups/managed-group-usage').then((m) => ({
+    default: m.ManagedGroupUsage,
+  }))
+)
+
 function LogStatCardsFallback() {
   return (
     <div className='overflow-hidden rounded-lg border'>
@@ -194,6 +200,9 @@ const SECTION_META: Record<DashboardSectionId, { titleKey: string }> = {
   users: {
     titleKey: 'User Analytics',
   },
+  'managed-groups': {
+    titleKey: 'Group Usage',
+  },
 }
 
 export function Dashboard() {
@@ -201,6 +210,9 @@ export function Dashboard() {
   const navigate = useNavigate()
   const params = route.useParams()
   const userRole = useAuthStore((state) => state.auth.user?.role)
+  const managedGroupUsage = useAuthStore(
+    (state) => state.auth.user?.permissions?.managed_group_usage === true
+  )
   const activeSection = (params.section ??
     DASHBOARD_DEFAULT_SECTION) as DashboardSectionId
 
@@ -252,10 +264,15 @@ export function Dashboard() {
   const isAdmin = Boolean(userRole && userRole >= ROLE.ADMIN)
   const visibleSections = useMemo(
     () =>
-      DASHBOARD_SECTION_IDS.filter(
-        (section) => section !== 'overview' && (section !== 'users' || isAdmin)
-      ),
-    [isAdmin]
+      managedGroupUsage
+        ? (['managed-groups'] as DashboardSectionId[])
+        : DASHBOARD_SECTION_IDS.filter(
+            (section) =>
+              section !== 'overview' &&
+              section !== 'managed-groups' &&
+              (section !== 'users' || isAdmin)
+          ),
+    [isAdmin, managedGroupUsage]
   )
   const handleSectionChange = useCallback(
     (section: string) => {
@@ -413,6 +430,13 @@ export function Dashboard() {
                   filters={modelFilters}
                   sensitiveVisible={flowSensitiveVisible}
                 />
+              </Suspense>
+            </FadeIn>
+          )}
+          {activeSection === 'managed-groups' && (
+            <FadeIn>
+              <Suspense fallback={<ModelChartsFallback />}>
+                <LazyManagedGroupUsage />
               </Suspense>
             </FadeIn>
           )}

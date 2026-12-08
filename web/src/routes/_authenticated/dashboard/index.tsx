@@ -19,12 +19,20 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { DASHBOARD_DEFAULT_SECTION } from '@/features/dashboard/section-registry'
+import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/dashboard/')({
   beforeLoad: () => {
+    const managedGroupUsage =
+      useAuthStore.getState().auth.user?.permissions?.managed_group_usage ===
+      true
     throw redirect({
       to: '/dashboard/$section',
-      params: { section: DASHBOARD_DEFAULT_SECTION },
+      params: {
+        section: managedGroupUsage
+          ? 'managed-groups'
+          : DASHBOARD_DEFAULT_SECTION,
+      },
     })
   },
 })

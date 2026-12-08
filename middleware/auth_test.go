@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/golang-jwt/jwt/v5"
@@ -33,7 +35,7 @@ func setupDashboardAuthMiddlewareTest(t *testing.T) {
 	previousSecret := common.SessionSecret
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.GroupManagerScope{}, &model.Option{}))
 	model.DB = db
 	model.LOG_DB = db
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
@@ -328,6 +330,7 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	router.GET("/api/user/access_tokens", UserAuth(), ok)
 	router.GET("/api/undeclared", UserAuth(), ok)
 	router.GET("/api/channel/", AdminAuth(), RequirePermission(authz.ChannelRead), ok)
+	router.GET("/api/group/manage", RootAuth(), ok)
 	router.GET("/api/pricing", TryUserAuth(), ok)
 
 	for _, test := range []struct {
@@ -390,6 +393,18 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	assert.Equal(t, http.StatusOK, response.Code)
 	assert.JSONEq(t, `{"id":0}`, response.Body.String(), "optional authentication treats a retired token as anonymous")
 	assert.Equal(t, http.StatusOK, middlewareBearerRequest(router, "/api/user/self", profile).Code, "the deadline only retires legacy tokens")
+
+	// Root-only group management enforces both PAT scope and RootAuth RBAC.
+	adminGroupRead, _ := createMiddlewareScopedToken(t, admin.Id, 0, "group:read")
+	assert.Equal(t, http.StatusForbidden, middlewareBearerRequest(router, "/api/group/manage", adminGroupRead).Code, "Admin user must not pass RootAuth even with group:read scope")
+	rootUser := createMiddlewarePATUser(t, "route-rule-root", "middleware-root-legacy")
+	require.NoError(t, model.DB.Model(rootUser).Update("role", common.RoleRootUser).Error)
+	rootProfileOnly, _ := createMiddlewareScopedToken(t, rootUser.Id, 0, "profile:read")
+	rootGroupRead, _ := createMiddlewareScopedToken(t, rootUser.Id, 0, "group:read")
+	rootDenied := middlewareBearerRequest(router, "/api/group/manage", rootProfileOnly)
+	assert.Equal(t, http.StatusForbidden, rootDenied.Code)
+	assert.Contains(t, rootDenied.Body.String(), `"code":"ACCESS_TOKEN_SCOPE_DENIED"`)
+	assert.Equal(t, http.StatusOK, middlewareBearerRequest(router, "/api/group/manage", rootGroupRead).Code)
 }
 
 func TestAccessTokenIdentityAndSingleLookup(t *testing.T) {
@@ -448,10 +463,12 @@ func TestAccessTokenIdentityAndSingleLookup(t *testing.T) {
 				assert.Equal(t, service.AuthIdentity{UserID: user.Id, SessionID: model.AccessTokenSessionID(token.Id), UserAuthVersion: user.AuthVersion, SessionVersion: model.AccessTokenSessionVersion}, body.Identity)
 			}
 			// The access audit and authentication share one lookup: the
-			// credential query plus the owner's user row.
-			assert.Len(t, queries, 2)
+			// credential query, the owner's user row, and one real-time
+			// group_manager_scopes check for common users.
+			assert.Len(t, queries, 3)
 			assert.Equal(t, test.tokenTable, countQueries("user_access_tokens", "token_hash"))
 			assert.Equal(t, test.legacyQuery, countQueries("users", "access_token = "))
+			assert.Equal(t, 1, countQueries("group_manager_scopes", "user_id"))
 		})
 	}
 }
@@ -533,4 +550,72 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
+}
+
+func TestTokenAuthAllowsInternalServiceGroupUntilDisabled(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}, &model.ServiceGroup{}, &model.ChannelGroup{}, &model.GroupAlias{}))
+	t.Cleanup(setting.ResetGroupStatusSnapshot)
+
+	internalGrp, err := model.CreateServiceGroup(model.ServiceGroupUpsertInput{
+		Name:           "crb-internal",
+		Description:    "Internal Routing Group",
+		Status:         model.ServiceGroupStatusEnabled,
+		Ratio:          1,
+		UserSelectable: false,
+	})
+	require.NoError(t, err)
+
+	owner := createMiddlewarePATUser(t, "internal-key-owner", "internal-owner-pat-placeholder")
+	require.NoError(t, model.DB.Model(owner).Updates(map[string]any{
+		"group": "default",
+		"quota": 50000,
+	}).Error)
+
+	rawKey := "1234567890abcdef1234567890abcdef1234567890abcdef"
+	tok := &model.Token{
+		UserId:         owner.Id,
+		Key:            rawKey,
+		Name:           "bound-internal-key",
+		Status:         common.TokenStatusEnabled,
+		UnlimitedQuota: true,
+		ExpiredTime:    -1,
+		Group:          "crb-internal",
+	}
+	require.NoError(t, model.DB.Create(tok).Error)
+
+	router := gin.New()
+	router.POST("/v1/chat/completions", TokenAuth(), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"using_group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup)})
+	})
+
+	call := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req.Header.Set("Authorization", "Bearer sk-"+rawKey)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Bound token on an enabled internal-only group (user_selectable=false) relays cleanly.
+	resOK := call()
+	assert.Equal(t, http.StatusOK, resOK.Code, resOK.Body.String())
+	assert.Contains(t, resOK.Body.String(), `"using_group":"crb-internal"`)
+
+	// ExplicitTokenAutoGroups also keeps internal-only enabled groups.
+	assert.Equal(t, []string{"crb-internal"}, service.FilterUserTokenAutoGroups("default", []string{"crb-internal"}))
+
+	// Disabling the group immediately blocks traffic with 403.
+	_, err = model.UpdateServiceGroup(internalGrp.Id, model.ServiceGroupUpsertInput{
+		Name:           "crb-internal",
+		Description:    "Internal Routing Group",
+		Status:         model.ServiceGroupStatusDisabled,
+		Ratio:          1,
+		UserSelectable: false,
+	})
+	require.NoError(t, err)
+	resBlocked := call()
+	assert.Equal(t, http.StatusForbidden, resBlocked.Code, resBlocked.Body.String())
 }

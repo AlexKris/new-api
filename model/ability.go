@@ -2,12 +2,14 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/dto"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/samber/lo"
@@ -192,7 +194,7 @@ func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters
 
 	var channels []*Channel
 	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
-		if identityFilterRequiresKey(filters) {
+		if identityFilterRequiresKey(filters) || dataMaskingFilterPresent(filters) {
 			return nil
 		}
 		return abilities
@@ -220,6 +222,96 @@ func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
 		}
 	}
 	return false
+}
+
+func dataMaskingFilterPresent(filters []dto.ChannelFilter) bool {
+	for _, filter := range filters {
+		if filter.Kind == dto.FilterDataMaskingPolicy {
+			return true
+		}
+	}
+	return false
+}
+
+// EvaluateCandidatePoolTrustedPlaintextDB evaluates all enabled candidate
+// channels for (group, model) in a single primary-DB pass using the exact same
+// exact/normalized model lookup and filter evaluation as GetChannel. Returns
+// (candidateCount, allTrusted, err). Fails closed with an error if DB queries
+// fail or if any enabled candidate channel has corrupted setting/other_settings
+// JSON (never mutating the DB).
+func EvaluateCandidatePoolTrustedPlaintextDB(group, modelName string, filters []dto.ChannelFilter) (int, bool, error) {
+	if DB == nil {
+		return 0, false, errors.New("primary db unavailable")
+	}
+	resolveModel := func(m string) (int, bool, error) {
+		var abilities []Ability
+		if err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, m, true).Find(&abilities).Error; err != nil {
+			return 0, false, err
+		}
+		if len(abilities) == 0 {
+			return 0, false, nil
+		}
+		channelIDs := make([]int, 0, len(abilities))
+		seen := make(map[int]struct{}, len(abilities))
+		for _, a := range abilities {
+			if _, ok := seen[a.ChannelId]; !ok {
+				seen[a.ChannelId] = struct{}{}
+				channelIDs = append(channelIDs, a.ChannelId)
+			}
+		}
+		var channels []*Channel
+		if err := DB.Where("id IN ?", channelIDs).Find(&channels).Error; err != nil {
+			return 0, false, err
+		}
+		byID := make(map[int]*Channel, len(channels))
+		for _, ch := range channels {
+			byID[ch.Id] = ch
+		}
+		outSeen := make(map[int]struct{}, len(channelIDs))
+		allTrusted := true
+		for _, a := range abilities {
+			ch := byID[a.ChannelId]
+			if ch == nil {
+				return 0, false, fmt.Errorf("candidate channel %d missing from primary db", a.ChannelId)
+			}
+			if ch.Status != common.ChannelStatusEnabled {
+				continue
+			}
+			policy, err := ch.EffectiveDataMaskingPolicy()
+			if err != nil {
+				return 0, false, err
+			}
+			if _, err := ch.ParseOtherSettings(); err != nil {
+				return 0, false, err
+			}
+			if len(filters) > 0 {
+				if ok, _ := ChannelSatisfiesFilters(ch, modelName, filters); !ok {
+					continue
+				}
+			}
+			if _, ok := outSeen[ch.Id]; !ok {
+				outSeen[ch.Id] = struct{}{}
+				if policy != kitdto.ChannelDataMaskingPolicyTrustedPlaintext {
+					allTrusted = false
+				}
+			}
+		}
+		if len(outSeen) == 0 {
+			return 0, false, nil
+		}
+		return len(outSeen), allTrusted, nil
+	}
+	count, allTrusted, err := resolveModel(modelName)
+	if err != nil {
+		return 0, false, err
+	}
+	if normalized := ratio_setting.RoutingMatchModelName(modelName); count == 0 && normalized != "" && normalized != modelName {
+		count, allTrusted, err = resolveModel(normalized)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	return count, allTrusted, nil
 }
 
 func (channel *Channel) AddAbilities(tx *gorm.DB) error {

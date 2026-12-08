@@ -795,6 +795,8 @@ func TestInputPreConsumeMultiplierLegacyAndRequestPrices(t *testing.T) {
 // priceTestReservation observes the reservation requested before image submission.
 type priceTestReservation struct{ held int }
 
+func (r *priceTestReservation) ReserveStreamingQuota(int) error { return nil }
+
 func (s *priceTestReservation) Settle(int) error         { return nil }
 func (s *priceTestReservation) Refund(*gin.Context)      {}
 func (s *priceTestReservation) NeedsRefund() bool        { return false }

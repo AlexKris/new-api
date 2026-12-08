@@ -3,20 +3,26 @@ package volcengine
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
+
+var volcengineTTSDialFunc = func(ctx context.Context, requestURL string, header http.Header) (*websocket.Conn, *http.Response, error) {
+	return websocket.DefaultDialer.DialContext(ctx, requestURL, header)
+}
 
 type VolcengineTTSRequest struct {
 	App     VolcengineTTSApp     `json:"app"`
@@ -154,7 +160,7 @@ func handleTTSResponse(c *gin.Context, resp *http.Response, info *relaycommon.Re
 	defer resp.Body.Close()
 
 	var volcResp VolcengineTTSResponse
-	if unmarshalErr := json.Unmarshal(body, &volcResp); unmarshalErr != nil {
+	if unmarshalErr := common.Unmarshal(body, &volcResp); unmarshalErr != nil {
 		return nil, types.NewErrorWithStatusCode(
 			errors.New("failed to parse volcengine response"),
 			types.ErrorCodeBadResponseBody,
@@ -209,7 +215,15 @@ func handleTTSWebSocketResponse(c *gin.Context, requestURL string, volcRequest V
 	header := http.Header{}
 	header.Set("Authorization", fmt.Sprintf("Bearer;%s", token))
 
-	conn, resp, dialErr := websocket.DefaultDialer.DialContext(context.Background(), requestURL, header)
+	if dec, ok := service.GetDataMaskingDecision(c); ok && dec != nil && dec.Mode == service.DataMaskingDecisionProtected {
+		return nil, types.NewErrorWithStatusCode(
+			errors.New("volcengine tts websocket is not supported under mandatory data masking"),
+			types.ErrorCode("DATA_MASKING_UNSUPPORTED_PROTOCOL"),
+			http.StatusUnprocessableEntity,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	conn, resp, dialErr := volcengineTTSDialFunc(context.Background(), requestURL, header)
 	if dialErr != nil {
 		if resp != nil {
 			return nil, types.NewErrorWithStatusCode(
@@ -226,7 +240,7 @@ func handleTTSWebSocketResponse(c *gin.Context, requestURL string, volcRequest V
 	}
 	defer conn.Close()
 
-	payload, marshalErr := json.Marshal(volcRequest)
+	payload, marshalErr := common.Marshal(volcRequest)
 	if marshalErr != nil {
 		return nil, types.NewErrorWithStatusCode(
 			fmt.Errorf("failed to marshal request: %w", marshalErr),
@@ -235,6 +249,11 @@ func handleTTSWebSocketResponse(c *gin.Context, requestURL string, volcRequest V
 		)
 	}
 
+	// Re-verify locked policy right before writing the first business frame in
+	// case channel trust was revoked during the WebSocket handshake.
+	if dmWriteErr := channel.VerifyOutboundDataMaskingPolicyOnly(c, info); dmWriteErr != nil {
+		return nil, dmWriteErr
+	}
 	if sendErr := FullClientRequest(conn, payload); sendErr != nil {
 		return nil, types.NewErrorWithStatusCode(
 			fmt.Errorf("failed to send request: %w", sendErr),

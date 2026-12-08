@@ -128,6 +128,10 @@ export interface UserFormData {
   admin_permissions?: AdminPermissionMatrix
 }
 
+export interface ManagedGroupsData {
+  groups: string[]
+}
+
 export type ManageUserAction =
   | 'promote'
   | 'demote'

@@ -367,6 +367,10 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 		constraints.AddFilter(filter)
 		constraints.AddFilter(dto.ChannelFilter{Kind: dto.FilterRequestPath, RequestPath: c.Request.URL.Path})
 		group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+		if _, dmErr := service.ResolveAndLockDataMaskingDecision(c, request.Model, group, c.Request.URL.Path); dmErr != nil {
+			abortWithOpenAiMessage(c, dmErr.StatusCode, dmErr.Error(), dmErr.GetErrorCode())
+			return
+		}
 		channel, _, selectErr := service.SelectChannelForRequest(c, request.Model, &service.RetryParam{
 			Ctx: c, ModelName: request.Model, TokenGroup: group,
 			RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0),

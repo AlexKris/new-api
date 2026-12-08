@@ -27,7 +27,12 @@ import {
   RESPONSE_TIME_THRESHOLDS,
   TYPE_TO_KEY_PROMPT,
 } from '../constants'
-import type { Channel, ChannelSettings, ChannelOtherSettings } from '../types'
+import type {
+  Channel,
+  ChannelDataMaskingPolicy,
+  ChannelSettings,
+  ChannelOtherSettings,
+} from '../types'
 
 // ============================================================================
 // Channel Type Utilities
@@ -288,6 +293,19 @@ export function parseChannelSettings(
   } catch {
     return {}
   }
+}
+
+export function resolveChannelDataMaskingPolicy(
+  settings: Pick<ChannelSettings, 'data_masking_policy' | 'data_masking_enabled'>
+): ChannelDataMaskingPolicy {
+  if (
+    settings.data_masking_policy === 'unset' ||
+    settings.data_masking_policy === 'required' ||
+    settings.data_masking_policy === 'trusted_plaintext'
+  ) {
+    return settings.data_masking_policy
+  }
+  return settings.data_masking_enabled === true ? 'required' : 'unset'
 }
 
 /**

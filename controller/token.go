@@ -1,7 +1,10 @@
 package controller
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -12,11 +15,13 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 )
+
+const defaultTokenGroupQueryValue = "__default__"
 
 type tokenAutoGroupsInput struct {
 	Set    bool
@@ -34,14 +39,44 @@ func (input *tokenAutoGroupsInput) UnmarshalJSON(data []byte) error {
 
 type tokenRequest struct {
 	model.Token
-	AutoGroups tokenAutoGroupsInput `json:"auto_groups"`
-	// 指针区分“未传”和显式 false：新建时未传即开启，更新时未传则保留原值。
+	AutoGroups              tokenAutoGroupsInput `json:"auto_groups"`
+	DisablePayloadRetention *bool                `json:"disable_payload_retention"`
+	DataMaskingEnabled      *bool                `json:"data_masking_enabled"`
+	DataMaskingMode         *string              `json:"data_masking_mode"`
+	// 指针区分“未传”和显式 false：新建时未传即关闭，更新时未传则保留原值。
 	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
 }
 
 type tokenResponse struct {
 	*model.Token
-	AutoGroups []string `json:"auto_groups"`
+	AutoGroups              []string `json:"auto_groups"`
+	DisablePayloadRetention *bool    `json:"disable_payload_retention,omitempty"`
+	DataMaskingEnabled      *bool    `json:"data_masking_enabled,omitempty"`
+	DataMaskingMode         string   `json:"data_masking_mode,omitempty"`
+}
+
+func resolveRequestedTokenDataMaskingMode(modePtr *string, enabledPtr *bool) (string, bool, error) {
+	if modePtr == nil && enabledPtr == nil {
+		return "", false, nil
+	}
+	if modePtr != nil {
+		mode := *modePtr
+		if !model.IsValidTokenDataMaskingMode(mode) {
+			return "", true, common.NewMessage("Invalid parameters")
+		}
+		if enabledPtr != nil {
+			expectedLegacy := mode == model.TokenDataMaskingModeEnabled
+			if *enabledPtr != expectedLegacy {
+				return "", true, common.NewMessage("Invalid parameters")
+			}
+		}
+		return mode, true, nil
+	}
+	if *enabledPtr {
+		return model.TokenDataMaskingModeEnabled, true, nil
+	}
+	// Legacy boolean false maps strictly to inherit, never silently exempt.
+	return model.TokenDataMaskingModeInherit, true, nil
 }
 
 func maxTokenQuota() int {
@@ -54,7 +89,7 @@ func maxTokenQuota() int {
 	return quota
 }
 
-func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
+func buildMaskedTokenResponse(token *model.Token, includeRetentionPolicy bool) *tokenResponse {
 	if token == nil {
 		return nil
 	}
@@ -68,15 +103,31 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	if len(autoGroups) == 0 {
 		autoGroups = nil
 	}
-	return &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups}
+	response := &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups}
+	if includeRetentionPolicy {
+		response.DisablePayloadRetention = &maskedToken.DisablePayloadRetention
+		effectiveMode := maskedToken.EffectiveDataMaskingMode()
+		legacyEnabled := effectiveMode == model.TokenDataMaskingModeEnabled
+		response.DataMaskingEnabled = &legacyEnabled
+		response.DataMaskingMode = effectiveMode
+	}
+	return response
 }
 
-func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
+func buildMaskedTokenResponses(tokens []*model.Token, includeRetentionPolicy bool) []*tokenResponse {
 	maskedTokens := make([]*tokenResponse, 0, len(tokens))
 	for _, token := range tokens {
-		maskedTokens = append(maskedTokens, buildMaskedTokenResponse(token))
+		maskedTokens = append(maskedTokens, buildMaskedTokenResponse(token, includeRetentionPolicy))
 	}
 	return maskedTokens
+}
+
+func getTokenManagementScope(c *gin.Context) (model.TokenScope, error) {
+	scope, ok := common.GetContextKeyType[model.TokenScope](c, constant.ContextKeyTokenManagementScope)
+	if !ok {
+		return model.TokenScope{}, model.ErrTokenScopeDenied
+	}
+	return scope, nil
 }
 
 func getTokenRequestUserGroup(c *gin.Context) (string, error) {
@@ -104,10 +155,14 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 		return false
 	}
 
-	userGroup, err := getTokenRequestUserGroup(c)
-	if err != nil {
-		common.ApiError(c, err)
-		return false
+	userGroup := ""
+	if c.GetInt("role") != common.RoleRootUser {
+		var err error
+		userGroup, err = getTokenRequestUserGroup(c)
+		if err != nil {
+			common.ApiError(c, err)
+			return false
+		}
 	}
 	seen := make(map[string]struct{}, len(groups))
 	for _, group := range groups {
@@ -116,7 +171,11 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 			return false
 		}
 		seen[group] = struct{}{}
-		if !service.IsUserSelectableGroup(userGroup, group) {
+		valid := ratio_setting.ContainsGroupRatio(group)
+		if c.GetInt("role") != common.RoleRootUser {
+			valid = service.IsUserSelectableGroup(userGroup, group)
+		}
+		if !valid {
 			common.ApiErrorT(c, "Auto group {{group}} is unavailable or unauthorized", map[string]any{"group": group})
 			return false
 		}
@@ -129,53 +188,171 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 	return true
 }
 
+func validateTokenGroup(c *gin.Context, group string) bool {
+	if group == "" || group == "auto" {
+		return true
+	}
+	valid := ratio_setting.ContainsGroupRatio(group)
+	if c.GetInt("role") != common.RoleRootUser {
+		userGroup, err := getTokenRequestUserGroup(c)
+		if err != nil {
+			common.ApiError(c, err)
+			return false
+		}
+		valid = service.IsUserSelectableGroup(userGroup, group)
+	}
+	if !valid {
+		common.ApiErrorT(c, "Auto group {{group}} is unavailable or unauthorized", map[string]any{"group": group})
+		return false
+	}
+	return true
+}
+
+func parseTokenStatuses(c *gin.Context) ([]int, error) {
+	var statuses []int
+	for _, value := range c.QueryArray("status") {
+		for _, item := range strings.Split(value, ",") {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			status, err := strconv.Atoi(item)
+			if err != nil {
+				return nil, fmt.Errorf("invalid token status %q: %w", item, err)
+			}
+			statuses = append(statuses, status)
+		}
+	}
+	return statuses, nil
+}
+
+func parseTokenGroups(c *gin.Context) []string {
+	var groups []string
+	for _, value := range c.QueryArray("group") {
+		for _, item := range strings.Split(value, ",") {
+			item = strings.TrimSpace(item)
+			if item == defaultTokenGroupQueryValue {
+				groups = append(groups, "")
+			} else if item != "" {
+				groups = append(groups, item)
+			}
+		}
+	}
+	return groups
+}
+
+func buildTokenListFilters(c *gin.Context) (model.TokenListFilters, error) {
+	statuses, err := parseTokenStatuses(c)
+	if err != nil {
+		return model.TokenListFilters{}, err
+	}
+	return model.TokenListFilters{
+		Statuses: statuses,
+		Groups:   parseTokenGroups(c),
+	}, nil
+}
+
 func GetAllTokens(c *gin.Context) {
-	userId := c.GetInt("id")
-	pageInfo := common.GetPageQuery(c)
-	tokens, err := model.GetAllUserTokens(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	scope, err := getTokenManagementScope(c)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	total, _ := model.CountUserTokens(userId)
+	pageInfo := common.GetPageQuery(c)
+	filters, err := buildTokenListFilters(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	tokens, err := model.GetAllUserTokens(scope, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), c.Query("sort_by"), c.Query("sort_order"), filters)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	total, err := model.CountUserTokensWithFilters(scope, filters)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
+	pageInfo.SetItems(buildMaskedTokenResponses(tokens, c.GetInt("role") == common.RoleRootUser))
 	common.ApiSuccess(c, pageInfo)
 }
 
 func SearchTokens(c *gin.Context) {
-	userId := c.GetInt("id")
+	scope, err := getTokenManagementScope(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	keyword := c.Query("keyword")
 	token := c.Query("token")
 
 	pageInfo := common.GetPageQuery(c)
+	filters, err := buildTokenListFilters(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
-	tokens, total, err := model.SearchUserTokens(userId, keyword, token, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	tokens, total, err := model.SearchUserTokens(scope, keyword, token, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), c.Query("sort_by"), c.Query("sort_order"), filters)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
+	pageInfo.SetItems(buildMaskedTokenResponses(tokens, c.GetInt("role") == common.RoleRootUser))
 	common.ApiSuccess(c, pageInfo)
+}
+
+func GetTokenGroupCounts(c *gin.Context) {
+	scope, err := getTokenManagementScope(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	statuses, err := parseTokenStatuses(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	counts, err := model.CountUserTokensByGroup(scope, statuses)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, counts)
 }
 
 func GetToken(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
-	userId := c.GetInt("id")
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	token, err := model.GetTokenByIds(id, userId)
+	scope, err := getTokenManagementScope(c)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, buildMaskedTokenResponse(token))
+	token, err := model.GetTokenByIds(id, scope)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, buildMaskedTokenResponse(token, c.GetInt("role") == common.RoleRootUser))
 }
 
 func GetTokenAutoGroups(c *gin.Context) {
+	if c.GetInt("role") == common.RoleRootUser {
+		groups := make([]string, 0)
+		for group := range ratio_setting.GetGroupRatioCopy() {
+			groups = append(groups, group)
+		}
+		sort.Strings(groups)
+		common.ApiSuccess(c, gin.H{"groups": groups, "max_count": setting.GetMaxTokenAutoGroups()})
+		return
+	}
 	userGroup, err := getTokenRequestUserGroup(c)
 	if err != nil {
 		common.ApiError(c, err)
@@ -189,12 +366,16 @@ func GetTokenAutoGroups(c *gin.Context) {
 
 func GetTokenKey(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
-	userId := c.GetInt("id")
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	token, err := model.GetTokenByIds(id, userId)
+	scope, err := getTokenManagementScope(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	token, err := model.GetTokenByIds(id, scope)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -210,7 +391,7 @@ func GetTokenKey(c *gin.Context) {
 func GetTokenStatus(c *gin.Context) {
 	tokenId := c.GetInt("token_id")
 	userId := c.GetInt("id")
-	token, err := model.GetTokenByIds(tokenId, userId)
+	token, err := model.GetTokenByIds(tokenId, model.UserTokenScope(userId))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -297,8 +478,13 @@ func GetTokenUsage(c *gin.Context) {
 }
 
 func AddToken(c *gin.Context) {
+	scope, err := getTokenManagementScope(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	request := tokenRequest{}
-	err := c.ShouldBindJSON(&request)
+	err = c.ShouldBindJSON(&request)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -322,15 +508,7 @@ func AddToken(c *gin.Context) {
 			return
 		}
 	}
-	// 检查用户令牌数量是否已达上限
-	maxTokens := operation_setting.GetMaxUserTokens()
-	count, err := model.CountUserTokens(c.GetInt("id"))
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	if int(count) >= maxTokens {
-		common.ApiErrorT(c, "Maximum number of tokens reached ({{max}})", map[string]any{"max": maxTokens})
+	if !validateTokenGroup(c, token.Group) {
 		return
 	}
 	if token.Group == "auto" {
@@ -363,9 +541,51 @@ func AddToken(c *gin.Context) {
 		CrossGroupRetry:    token.CrossGroupRetry,
 		AutoGroups:         token.AutoGroups,
 	}
-	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery == nil || *request.AllowUserQuotaQuery
-	err = cleanToken.Insert()
+	if c.GetInt("role") == common.RoleRootUser {
+		requestedMode, modeSpecified, modeErr := resolveRequestedTokenDataMaskingMode(request.DataMaskingMode, request.DataMaskingEnabled)
+		if modeErr != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, modeErr)
+			return
+		}
+		enablesRootFlag := (request.DisablePayloadRetention != nil && *request.DisablePayloadRetention) ||
+			(modeSpecified && requestedMode != model.TokenDataMaskingModeInherit)
+		if enablesRootFlag && c.GetBool("use_access_token") {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "AUTH_SESSION_REQUIRED",
+				"message": "This operation requires dashboard session authentication. API access token is not allowed.",
+			})
+			return
+		}
+		if request.DisablePayloadRetention != nil {
+			cleanToken.DisablePayloadRetention = *request.DisablePayloadRetention
+		}
+		if modeSpecified {
+			cleanToken.DataMaskingMode = requestedMode
+			cleanToken.DataMaskingEnabled = requestedMode == model.TokenDataMaskingModeEnabled
+		} else {
+			cleanToken.DataMaskingMode = model.TokenDataMaskingModeInherit
+			cleanToken.DataMaskingEnabled = false
+		}
+	} else {
+		cleanToken.DataMaskingMode = model.TokenDataMaskingModeInherit
+		cleanToken.DataMaskingEnabled = false
+	}
+	cleanToken.AllowUserQuotaQuery = request.AllowUserQuotaQuery != nil && *request.AllowUserQuotaQuery
+	err = cleanToken.InsertWithManagementScopeAndAudit(scope, c.GetInt("role") != common.RoleRootUser, model.BuildSecurityAuditContext(c))
 	if err != nil {
+		if errors.Is(err, model.ErrTokenManager) {
+			c.JSON(http.StatusForbidden, gin.H{"success": false, "code": "GROUP_MANAGER_READ_ONLY", "message": err.Error()})
+			return
+		}
+		if errors.Is(err, model.ErrDataMaskingExplicitExemptionDisabled) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "FEATURE_DISABLED",
+				"message": "Explicit data masking exemption is currently disabled.",
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -379,8 +599,12 @@ func AddToken(c *gin.Context) {
 
 func DeleteToken(c *gin.Context) {
 	id, _ := strconv.Atoi(c.Param("id"))
-	userId := c.GetInt("id")
-	token, err := model.GetTokenByIds(id, userId)
+	scope, err := getTokenManagementScope(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	token, err := model.GetTokenByIds(id, scope)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -400,10 +624,14 @@ func DeleteToken(c *gin.Context) {
 }
 
 func UpdateToken(c *gin.Context) {
-	userId := c.GetInt("id")
+	scope, err := getTokenManagementScope(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	statusOnly := c.Query("status_only")
 	request := tokenRequest{}
-	err := c.ShouldBindJSON(&request)
+	err = c.ShouldBindJSON(&request)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -428,7 +656,7 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
-	cleanToken, err := model.GetTokenByIds(token.Id, userId)
+	cleanToken, err := model.GetTokenByIds(token.Id, scope)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -448,6 +676,9 @@ func UpdateToken(c *gin.Context) {
 	if statusOnly != "" {
 		cleanToken.Status = token.Status
 	} else {
+		if !validateTokenGroup(c, token.Group) {
+			return
+		}
 		// If you add more fields, please also update token.Update()
 		cleanToken.Name = token.Name
 		cleanToken.ExpiredTime = token.ExpiredTime
@@ -470,8 +701,56 @@ func UpdateToken(c *gin.Context) {
 			}
 		}
 	}
-	err = cleanToken.Update()
+	retentionPolicyChanged := false
+	previousRetentionPolicy := cleanToken.DisablePayloadRetention
+	dataMaskingChanged := false
+	dataMaskingModeSpecified := false
+	requestedDataMaskingMode := ""
+	previousDataMaskingMode := cleanToken.EffectiveDataMaskingMode()
+	if statusOnly == "" && c.GetInt("role") == common.RoleRootUser {
+		var modeErr error
+		requestedDataMaskingMode, dataMaskingModeSpecified, modeErr = resolveRequestedTokenDataMaskingMode(request.DataMaskingMode, request.DataMaskingEnabled)
+		if modeErr != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, modeErr)
+			return
+		}
+		retentionPolicyChanged = request.DisablePayloadRetention != nil && cleanToken.DisablePayloadRetention != *request.DisablePayloadRetention
+		dataMaskingChanged = dataMaskingModeSpecified && previousDataMaskingMode != requestedDataMaskingMode
+		if (retentionPolicyChanged || dataMaskingChanged) && c.GetBool("use_access_token") {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "AUTH_SESSION_REQUIRED",
+				"message": "This operation requires dashboard session authentication. API access token is not allowed.",
+			})
+			return
+		}
+		if retentionPolicyChanged {
+			cleanToken.DisablePayloadRetention = *request.DisablePayloadRetention
+		}
+	}
+	if dataMaskingModeSpecified && c.GetInt("role") == common.RoleRootUser && statusOnly == "" {
+		// Re-check session gate unconditionally when writing policy columns.
+		if c.GetBool("use_access_token") {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "AUTH_SESSION_REQUIRED",
+				"message": "This operation requires dashboard session authentication. API access token is not allowed.",
+			})
+			return
+		}
+		dataMaskingChanged, previousDataMaskingMode, err = cleanToken.UpdateWithDataMaskingPolicy(requestedDataMaskingMode, model.BuildSecurityAuditContext(c))
+	} else {
+		err = cleanToken.Update()
+	}
 	if err != nil {
+		if errors.Is(err, model.ErrDataMaskingExplicitExemptionDisabled) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "FEATURE_DISABLED",
+				"message": "Explicit data masking exemption is currently disabled.",
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -504,10 +783,21 @@ func UpdateToken(c *gin.Context) {
 		params["changed_fields"] = changedFields
 	}
 	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
+	if retentionPolicyChanged {
+		recordManageAudit(c, "token.payload_retention_update", map[string]interface{}{
+			"token_id": cleanToken.Id,
+			"from":     previousRetentionPolicy,
+			"to":       cleanToken.DisablePayloadRetention,
+		})
+	}
+	// token.data_masking_update is durably recorded inside the primary-DB
+	// transaction via security_audit_outbox and relayed idempotently to LOG_DB.
+	_ = dataMaskingChanged
+	_ = previousDataMaskingMode
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    buildMaskedTokenResponse(cleanToken),
+		"data":    buildMaskedTokenResponse(cleanToken, c.GetInt("role") == common.RoleRootUser),
 	})
 }
 
@@ -526,8 +816,12 @@ func DeleteTokenBatch(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	userId := c.GetInt("id")
-	count, err := model.BatchDeleteTokens(tokenBatch.Ids, userId)
+	scope, err := getTokenManagementScope(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	count, err := model.BatchDeleteTokens(tokenBatch.Ids, scope)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -556,10 +850,18 @@ func GetTokenKeysBatch(c *gin.Context) {
 		common.ApiErrorT(c, "Too many items in batch request, maximum is {{max}}", map[string]any{"max": 100})
 		return
 	}
-	userId := c.GetInt("id")
-	tokens, err := model.GetTokenKeysByIds(tokenBatch.Ids, userId)
+	scope, err := getTokenManagementScope(c)
 	if err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	tokens, err := model.GetTokenKeysByIds(tokenBatch.Ids, scope)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if len(tokens) != len(tokenBatch.Ids) {
+		common.ApiError(c, model.ErrTokenScopeDenied)
 		return
 	}
 	keysMap := make(map[int]string)
@@ -572,4 +874,62 @@ func GetTokenKeysBatch(c *gin.Context) {
 	params["returned_ids"] = returnedIDs
 	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
 	common.ApiSuccess(c, gin.H{"keys": keysMap})
+}
+
+func UpdateTokenDataMaskingBatch(c *gin.Context) {
+	if c.GetInt("role") != common.RoleRootUser {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
+	if c.GetBool("use_access_token") {
+		c.JSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"code":    "AUTH_SESSION_REQUIRED",
+			"message": "This operation requires dashboard session authentication. API access token is not allowed.",
+		})
+		return
+	}
+	var request struct {
+		Ids     []int   `json:"ids"`
+		Enabled *bool   `json:"enabled"`
+		Mode    *string `json:"mode"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil || len(request.Ids) == 0 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	mode, specified, modeErr := resolveRequestedTokenDataMaskingMode(request.Mode, request.Enabled)
+	if modeErr != nil || !specified {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if mode == model.TokenDataMaskingModeExempt && !common.IsDataMaskingExplicitExemptionEnabled() {
+		c.JSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"code":    "FEATURE_DISABLED",
+			"message": "Explicit data masking exemption is currently disabled.",
+		})
+		return
+	}
+	if len(request.Ids) > 200 {
+		common.ApiErrorT(c, "Too many items in batch request, maximum is {{max}}", map[string]any{"max": 200})
+		return
+	}
+	scope, err := getTokenManagementScope(c)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	matched, changedTokens, err := model.BatchUpdateTokenDataMaskingMode(request.Ids, mode, scope, model.BuildSecurityAuditContext(c))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	// Each changed token's audit event is durably recorded inside the same
+	// primary-DB transaction via security_audit_outbox and relayed to LOG_DB.
+	markAuditLogged(c)
+	common.ApiSuccess(c, gin.H{
+		"matched": matched,
+		"updated": len(changedTokens),
+	})
 }

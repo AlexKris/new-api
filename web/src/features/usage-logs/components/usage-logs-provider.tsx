@@ -17,14 +17,20 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 /* eslint-disable react-refresh/only-export-components */
-import { createContext, useContext, useState, type ReactNode } from 'react'
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useState,
+  type ReactNode,
+} from 'react'
 
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import type { ChannelAffinityInfo } from '../types'
 
-export type LogsViewScope = 'all' | 'self'
+export type LogsViewScope = 'all' | 'self' | 'managed'
 export type LogsViewAccess = 'self' | 'admin' | 'root'
 
 export function resolveLogsViewAccess(
@@ -55,13 +61,25 @@ const UsageLogsContext = createContext<UsageLogsContextValue | undefined>(
 )
 
 export function UsageLogsProvider({ children }: { children: ReactNode }) {
+  const managedGroupUsage = useAuthStore(
+    (state) => state.auth.user?.permissions?.managed_group_usage === true
+  )
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null)
   const [userInfoDialogOpen, setUserInfoDialogOpen] = useState(false)
   const [affinityTarget, setAffinityTarget] =
     useState<ChannelAffinityInfo | null>(null)
   const [affinityDialogOpen, setAffinityDialogOpen] = useState(false)
   const [sensitiveVisible, setSensitiveVisible] = useState(true)
-  const [viewScope, setViewScope] = useState<LogsViewScope>('all')
+  const [viewScope, setViewScope] = useState<LogsViewScope>(() =>
+    managedGroupUsage ? 'managed' : 'all'
+  )
+
+  useEffect(() => {
+    setViewScope((current) => {
+      if (managedGroupUsage) return 'managed'
+      return current === 'managed' ? 'all' : current
+    })
+  }, [managedGroupUsage])
 
   return (
     <UsageLogsContext.Provider
@@ -114,6 +132,7 @@ export function useLogsViewScope() {
     viewScope,
     setViewScope,
     isAdminView,
+    isManagedView: viewScope === 'managed',
     isRootView,
     viewAccess,
   }

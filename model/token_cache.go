@@ -66,7 +66,13 @@ if redis.call('EXISTS', KEYS[2]) == 1 then
   return 0
 end
 if redis.call('EXISTS', KEYS[1]) == 1 then
-  redis.call('EXPIRE', KEYS[1], ARGV[18])
+  if redis.call('HEXISTS', KEYS[1], 'DataMaskingEnabled') == 0 then
+    redis.call('HSET', KEYS[1], 'DataMaskingEnabled', ARGV[19])
+  end
+  if redis.call('HEXISTS', KEYS[1], 'DataMaskingMode') == 0 then
+    redis.call('HSET', KEYS[1], 'DataMaskingMode', ARGV[20])
+  end
+  redis.call('EXPIRE', KEYS[1], ARGV[21])
   return 2
 end
 redis.call('HSET', KEYS[1],
@@ -75,8 +81,9 @@ redis.call('HSET', KEYS[1],
   'UnlimitedQuota', ARGV[8], 'ModelLimitsEnabled', ARGV[9], 'ModelLimits', ARGV[10],
   'AllowIps', ARGV[11], 'Group', ARGV[12], 'CrossGroupRetry', ARGV[13],
   'AutoGroups', ARGV[14], 'RemainQuota', ARGV[15], 'UsedQuota', ARGV[16],
-  'AllowUserQuotaQuery', ARGV[17])
-redis.call('EXPIRE', KEYS[1], ARGV[18])
+  'DisablePayloadRetention', ARGV[17], 'AllowUserQuotaQuery', ARGV[18],
+  'DataMaskingEnabled', ARGV[19], 'DataMaskingMode', ARGV[20])
+redis.call('EXPIRE', KEYS[1], ARGV[21])
 return 1`
 
 	return common.RDB.Eval(context.Background(), script, []string{
@@ -87,7 +94,10 @@ return 1`
 		strconv.FormatBool(token.UnlimitedQuota), strconv.FormatBool(token.ModelLimitsEnabled),
 		token.ModelLimits, allowIps, token.Group, strconv.FormatBool(token.CrossGroupRetry),
 		token.AutoGroups, token.RemainQuota, token.UsedQuota,
+		strconv.FormatBool(token.DisablePayloadRetention),
 		strconv.FormatBool(token.AllowUserQuotaQuery),
+		strconv.FormatBool(token.DataMaskingEnabled),
+		token.DataMaskingMode,
 		tokenCacheTTLSeconds(),
 	).Int()
 }
@@ -98,8 +108,15 @@ func cacheGetTokenByKey(key string) (*Token, error) {
 		return nil, fmt.Errorf("redis is not enabled")
 	}
 	var token Token
-	if err := common.RedisHGetObj(getTokenCacheKey(key), &token); err != nil {
+	fields, err := common.RedisHGetObjFields(getTokenCacheKey(key), &token)
+	if err != nil {
 		return nil, err
+	}
+	if _, ok := fields["DataMaskingEnabled"]; !ok {
+		return nil, fmt.Errorf("token cache missing DataMaskingEnabled")
+	}
+	if _, ok := fields["DataMaskingMode"]; !ok {
+		return nil, fmt.Errorf("token cache missing DataMaskingMode")
 	}
 	if token.Id <= 0 {
 		return nil, fmt.Errorf("token cache is incomplete")

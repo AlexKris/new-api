@@ -239,6 +239,7 @@ export function getResponseTimeColor(
 export function formatModelName(log: UsageLog): {
   name: string
   isMapped: boolean
+  requestModel?: string
   actualModel?: string
   responseModel?: LogOtherData['response_model']
 } {
@@ -248,10 +249,15 @@ export function formatModelName(log: UsageLog): {
     other?.upstream_model_name &&
     other.upstream_model_name !== ''
   )
+  const requestModel =
+    other?.origin_model_name && other.origin_model_name !== ''
+      ? other.origin_model_name
+      : undefined
 
   return {
     name: log.model_name,
     isMapped,
+    requestModel,
     actualModel: isMapped ? other.upstream_model_name : undefined,
     responseModel: other?.response_model,
   }
@@ -491,6 +497,7 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'user.oauth_unbind': 'Removed an OAuth binding for the user',
   // System settings
   'option.update': 'Updated system setting {{key}}',
+  'option.request_policy_update': 'Updated request policy ({{changed_keys}})',
   'option.passkey_domains':
     'Updated Passkey domains: removed {{domains}}; affected {{known}}; unknown {{unknown}}',
   'option.passkey_domains_confirmed':
@@ -501,6 +508,10 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'option.payment_compliance': 'Confirmed payment compliance',
   'option.reset_ratio': 'Reset model ratios',
   'option.clear_affinity_cache': 'Cleared channel affinity cache',
+  'token.payload_retention_update':
+    'Updated token {{token_id}} payload retention from {{from}} to {{to}}',
+  'token.data_masking_update':
+    'Updated token {{token_id}} data masking from {{from}} to {{to}}',
   // Custom OAuth
   'custom_oauth.create': 'Created a custom OAuth provider',
   'custom_oauth.update': 'Updated a custom OAuth provider',

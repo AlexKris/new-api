@@ -275,4 +275,16 @@ describe('security page migration', () => {
       await screen.findByRole('button', { name: 'Delete Account' })
     ).toBeVisible()
   })
+
+  it('exposes the access tokens card for assigned group managers', async () => {
+    useAuthStore.getState().auth.setUser({
+      ...profile,
+      permissions: { sidebar_settings: false, managed_group_usage: true },
+    })
+    await renderPage()
+    const access = await screen.findByRole('region', {
+      name: 'Sessions & Access',
+    })
+    expect(within(access).getByText('Access tokens')).toBeVisible()
+  })
 })

@@ -17,9 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, within } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import i18next from 'i18next'
 import { afterEach, beforeAll, describe, expect, test } from 'vitest'
+
+import zh from '@/i18n/locales/zh.json'
 
 import type { UsageLog } from '../../data/schema'
 import type { LogOtherData } from '../../types'
@@ -64,7 +66,11 @@ function makeLog(other: LogOtherData): UsageLog {
   }
 }
 
-function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
+function renderDetails(
+  other: LogOtherData,
+  promptTokens = 0,
+  isAdmin = false
+): QueryClient {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -80,7 +86,7 @@ function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
     <QueryClientProvider client={queryClient}>
       <DetailsDialog
         log={{ ...makeLog(other), prompt_tokens: promptTokens }}
-        isAdmin={false}
+        isAdmin={isAdmin}
         isRoot={false}
         open
         onOpenChange={() => undefined}
@@ -274,4 +280,117 @@ describe('usage facts billing details', () => {
     expect(screen.queryByText('seconds')).toBeNull()
     expect(screen.getByText('Total Cost')).toBeInTheDocument()
   })
+})
+
+test('shows count-only data masking results and incomplete coverage to administrators', () => {
+  const queryClient = renderDetails(
+    {
+      admin_info: {
+        data_masking: {
+          mode: 'detect',
+          hits: { email: 7 },
+          errors: { dictionary: 1 },
+          elapsed_ms: 2,
+          truncated: true,
+          partial: true,
+        },
+      },
+    },
+    0,
+    true
+  )
+  expect(screen.getByText('Data masking')).toBeVisible()
+  expect(rowValue('Email addresses')).toBe('7')
+  expect(
+    screen.getByText('Detection truncated at the scan limit')
+  ).toBeVisible()
+  expect(screen.getByText('Some content could not be inspected')).toBeVisible()
+  expect(rowValue('Detection errors')).toContain('Dictionary words: 1')
+  queryClient.clear()
+})
+
+test('shows replace mode and replaced value counts to administrators', () => {
+  const queryClient = renderDetails(
+    {
+      admin_info: {
+        data_masking: {
+          mode: 'replace',
+          hits: { phone: 2, secret_keyword: 1 },
+          replaced: 1200,
+          elapsed_ms: 4,
+          truncated: false,
+        },
+      },
+    },
+    0,
+    true
+  )
+  expect(rowValue('Mode')).toBe('Replace matched values')
+  expect(rowValue('Replaced values')).toBe('1,200')
+  expect(rowValue('Phone numbers (mainland China)')).toBe('2')
+  expect(rowValue('Secret keywords')).toBe('1')
+  queryClient.clear()
+})
+
+test('shows a completed zero-hit scan to administrators', () => {
+  const queryClient = renderDetails(
+    {
+      admin_info: {
+        data_masking: {
+          mode: 'detect',
+          elapsed_ms: 0,
+          truncated: false,
+        },
+      },
+    },
+    0,
+    true
+  )
+  expect(screen.getByText('No matches in inspected text')).toBeVisible()
+  queryClient.clear()
+})
+
+test('hides data masking reports from ordinary users', () => {
+  const queryClient = renderDetails({
+    admin_info: {
+      data_masking: {
+        mode: 'detect',
+        hits: { email: 7 },
+        elapsed_ms: 2,
+        truncated: false,
+      },
+    },
+  } as LogOtherData)
+  expect(screen.queryByText('Data masking')).toBeNull()
+  queryClient.clear()
+})
+
+test('updates data masking labels when the language changes', async () => {
+  const language = i18next.language
+  const queryClient = renderDetails(
+    {
+      admin_info: {
+        data_masking: {
+          mode: 'detect',
+          hits: { email: 1000 },
+          elapsed_ms: 2,
+          truncated: true,
+        },
+      },
+    },
+    0,
+    true
+  )
+  try {
+    i18next.addResourceBundle('zhCN', 'translation', zh.translation)
+    await act(() => i18next.changeLanguage('zhCN'))
+    expect(screen.getByText(zh.translation['Data masking'])).toBeVisible()
+    expect(
+      screen.getByText(zh.translation['Detection truncated at the scan limit'])
+    ).toBeVisible()
+    expect(rowValue(zh.translation['Email addresses'])).toBe('1,000')
+  } finally {
+    queryClient.clear()
+    await act(() => i18next.changeLanguage(language))
+  }
 })

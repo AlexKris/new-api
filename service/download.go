@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/gin-gonic/gin"
 )
 
 // WorkerRequest Worker请求的数据结构
@@ -50,20 +51,48 @@ func DoWorkerRequest(req *WorkerRequest) (*http.Response, error) {
 }
 
 func DoDownloadRequest(originUrl string, reason ...string) (resp *http.Response, err error) {
-	if system_setting.EnableWorker() {
-		common.SysLog(common.LogText("downloading file from worker: %s, reason: %s", originUrl, strings.Join(reason, ", ")))
+	return DoDownloadRequestWithContext(nil, originUrl, reason...)
+}
+
+func DoDownloadRequestWithContext(c *gin.Context, originUrl string, reason ...string) (resp *http.Response, err error) {
+	safeLogURL := RedactURLForLog(originUrl)
+	decision, hasDecision := GetDataMaskingDecision(c)
+	protectedMode := hasDecision && decision != nil && decision.ProtectionRequired
+	// In mandatory data masking protected mode, NEVER delegate to an external
+	// Worker because the Worker follows redirects remotely without local
+	// per-hop CheckRedirect URL masking inspection. Always use the local
+	// SSRF-protected direct HTTP client with per-hop CheckRedirect validation.
+	if system_setting.EnableWorker() && !protectedMode {
+		common.SysLog(common.LogText("downloading file from worker: %s, reason: %s", safeLogURL, strings.Join(reason, ", ")))
 		req := &WorkerRequest{
 			URL: originUrl,
 			Key: system_setting.WorkerValidKey,
 		}
 		return DoWorkerRequest(req)
 	} else {
-		// SSRF防护：验证请求URL（非Worker模式）
+		// SSRF防护：验证请求URL（非Worker模式或保护态强制本地逐跳校验）
 		if err := ValidateSSRFProtectedFetchURL(originUrl); err != nil {
 			return nil, fmt.Errorf("request reject: %v", err)
 		}
 
-		common.SysLog(common.LogText("downloading from origin: %s, reason: %s", common.MaskSensitiveInfo(originUrl), strings.Join(reason, ", ")))
-		return GetSSRFProtectedHTTPClient().Get(originUrl)
+		common.SysLog(common.LogText("downloading from origin: %s, reason: %s", safeLogURL, strings.Join(reason, ", ")))
+		client := GetSSRFProtectedHTTPClient()
+		if protectedMode {
+			cloned := *client
+			baseCheck := client.CheckRedirect
+			cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+				if baseCheck != nil {
+					if rErr := baseCheck(req, via); rErr != nil {
+						return rErr
+					}
+				}
+				if apiErr := ValidateExternalImageURLBeforeFetch(c, req.URL.String()); apiErr != nil {
+					return apiErr
+				}
+				return nil
+			}
+			client = &cloned
+		}
+		return client.Get(originUrl)
 	}
 }

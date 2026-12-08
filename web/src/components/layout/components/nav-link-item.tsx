@@ -20,6 +20,7 @@ import { Link } from '@tanstack/react-router'
 
 import { cn } from '@/lib/utils'
 
+import { getTopNavEntries } from '../lib/top-nav-entries'
 import type { TopNavLink } from '../types'
 
 interface NavLinkItemProps {
@@ -76,9 +77,9 @@ export function NavLinkList({
 }: NavLinkListProps) {
   return (
     <>
-      {links.map((link, index) => (
+      {getTopNavEntries(links).map(({ link, key }) => (
         <NavLinkItem
-          key={index}
+          key={key}
           link={link}
           className={cn(className, itemClassName)}
         />

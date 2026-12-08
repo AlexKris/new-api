@@ -175,8 +175,10 @@ func loadPricingAdvancedCustomConfigs(enableAbilities []AbilityWithChannel) map[
 		if channel.Type != constant.ChannelTypeAdvancedCustom {
 			continue
 		}
-		if config := channel.GetOtherSettings().AdvancedCustom; config != nil {
-			configs[channelID] = config
+		if otherSettings, err := channel.ParseOtherSettings(); err != nil {
+			common.SysLog(common.LogText("load advanced custom channel settings parse error: channel_id=%d, error=%v", channelID, err))
+		} else if otherSettings.AdvancedCustom != nil {
+			configs[channelID] = otherSettings.AdvancedCustom
 		}
 	}
 	return configs
